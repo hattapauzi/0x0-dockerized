@@ -11,7 +11,7 @@ This file records runtime layout, request flows, schema, and security.
 ### Goals
 1. Accept file uploads from `curl` and browsers.
 2. Derive 64-character hexadecimal HMAC-SHA256 URLs from `FHOST_LINK_SECRET`. Without the secret, a guessed URL does not tell you whether a file exists. Legacy 12-character tokens return HTTP 301.
-3. Browser previews for `.md`, `.csv`, `video/*`, raster `image/*`, `application/pdf`, and `text/*`. `/download/` still returns the file. HTML, SVG, XML, and JavaScript are opaque attachments.
+3. Browser previews for `.md`, `.csv`, `video/*` (with Open Graph / Twitter Card embed metadata and optional on-demand poster thumbnails via `ffmpeg`/`ffprobe`), raster `image/*`, `application/pdf`, and `text/*`. `/download/` still returns the file. HTML, SVG, XML, and JavaScript are opaque attachments.
 4. Keep the original filename on download.
 5. Reject Windows executables and Java class/archive files, serve active web content as download-only, disable remote URL fetch and shortening, send `X-Content-Type-Options: nosniff`.
 6. Store each payload once by SHA-256 (`data/up/<sha256>`). Same content, extension, and original name share a canonical link and refresh retention.
@@ -32,9 +32,10 @@ flowchart TD
     end
 
     subgraph DockerCompose["Docker Compose Stack"]
-        subgraph AppService["App Container (0x0st)"]
+        subgraph AppService["App Container (0x0st, mem_limit: 1g)"]
             UWSGI["uWSGI Server (HTTP: 8080)"]
             FLASK["Flask Application (fhost.py)"]
+            FFMPEG["ffmpeg / ffprobe\n(on-demand video metadata & poster)"]
             ENTRY["docker-entrypoint.sh\n(migrations & permissions)"]
         end
 
@@ -50,6 +51,7 @@ flowchart TD
     subgraph HostStorage["Host Storage (data/)"]
         UP_DIR["data/up/\n(Content-Addressed Files by SHA-256)"]
         INDEX_DIR["data/up/.csv-index/\n(On-disk CSV scan indexes)"]
+        VIDEO_META_DIR["data/up/.video-meta/\n(Poster cache, JSON meta, .slots/)"]
         DB_DIR["data/db/\n(PostgreSQL: file & file_audit tables)"]
     end
 
@@ -61,9 +63,13 @@ flowchart TD
     FLASK -->|SQLAlchemy| PG
     FLASK -->|Read / Write| UP_DIR
     FLASK -->|Scan / Read Offsets| INDEX_DIR
+    FLASK -->|Subprocess w/ limits| FFMPEG
+    FFMPEG -->|Probe / Poster| VIDEO_META_DIR
+    FLASK -->|Serve /thumb/ & meta| VIDEO_META_DIR
     PG -->|Persist| DB_DIR
     CLEAN -->|Disk Retention & Pruning| UP_DIR
     CLEAN -->|Drop Orphan Indexes| INDEX_DIR
+    CLEAN -->|Drop Orphan Meta & Stale Temps| VIDEO_META_DIR
     CLEAN -->|Row Minimization & Audit Logs| PG
 ```
 
@@ -162,9 +168,14 @@ sequenceDiagram
                 Flask->>Flask: Parse Markdown, sanitize with Bleach, inject Mermaid wrappers
                 Flask-->>Browser: 200 OK (Render markdown_preview.html)
             else Target is video/* MIME
-                Flask-->>Browser: 200 OK (Render video_preview.html with HTML5 player)
-                Browser->>Flask: GET /download/<link><ext> (video stream)
+                Flask->>Flask: Optional video_meta (.video-meta/<sha256>)
+                Flask-->>Browser: 200 OK (Render video_preview.html + OG/Twitter tags)
+                Browser->>Flask: GET /raw/<link><ext> (inline video stream)
                 Flask->>FS: Stream range bytes (206 Partial Content)
+                opt Poster thumbnail available
+                    Browser->>Flask: GET /thumb/<link><ext>/poster.jpg
+                    Flask->>FS: Serve cached JPEG (Cache-Control: public, no-cache)
+                end
             else Target is raster image/*
                 Flask-->>Browser: 200 OK (Render image_preview.html)
                 Browser->>Flask: GET /raw/<link><ext> (inline image)
@@ -203,14 +214,53 @@ Loading a whole CSV into the DOM runs out of memory on large files. The preview 
 4. Full cell inspection (`/csv/<link><ext>?r=&c=`).
    Clicking a cell fetches the full cell text into a dialog.
 
-### 3.4 Data minimization and retention cleanup
+### 3.4 On-demand video metadata and thumbnail caching
+
+Metadata and poster extraction is strictly an optional enhancement. `GET /raw/` and `GET /download/` never invoke or depend on it, and `GET /<link><ext>` always degrades to a usable `200 OK` basic preview if extraction is busy, slow, failing, or missing `ffmpeg`/`ffprobe`.
+
+1. Cache layout (`data/up/.video-meta/`).
+   - `.slots/slot-0` … `slot-(N-1)`: cross-worker concurrency lockfiles.
+   - `<sha256>.json`: probed dimensions, duration, status, and optional `retry_after` timestamp.
+   - `<sha256>.jpg`: generated JPEG poster frame (when `has_thumb` is true).
+   Temporary files use `<sha256>.tmp-<pid>-<thread>.{jpg,json}` and are atomically replaced so `.jpg` is always in place before `.json` advertises `has_thumb: true`.
+
+2. Non-blocking locking and concurrency cap.
+   - Before invoking `ffprobe`/`ffmpeg`, acquire a non-blocking `fcntl.flock(..., LOCK_EX | LOCK_NB)` on one of the global slot files (default `FHOST_VIDEO_EXTRACT_CONCURRENCY = 2`, leaving at least 6 of 8 uWSGI request slots free).
+   - Then acquire a non-blocking per-video `flock` on the read-only payload file descriptor and re-check the cache.
+   - If any lock is busy, return immediately with `status: "busy"` (basic preview `200 OK`; `/thumb/` returns `503 Service Unavailable` with `Retry-After: 5`).
+
+3. Bounded execution and resource limits.
+   - Total wall-clock budget defaults to `4.0` seconds (`FHOST_VIDEO_EXTRACT_BUDGET`) across `ffprobe`, initial `ffmpeg` thumbnail extraction, optional `-ss 0` retry, and optional reduced-quality re-encode.
+   - Subprocesses run with `shell=False`, `stdin=subprocess.DEVNULL`, `-protocol_whitelist file`, `-probesize 5M -analyzeduration 5M`, and primary video stream selection (`-select_streams V:0` / `-map 0:V:0`, excluding cover art).
+   - `ffmpeg` sets `-threads 1 -filter_threads 1 -filter_complex_threads 1` before `-i` and `-threads 1` after `-i`.
+   - Inputs exceeding `8192 px` in either dimension or `32 MP` (`33,554,432` pixels) skip thumbnail decoding (enforced both after `ffprobe` and via `-max_pixels 33554432`).
+   - Each subprocess applies `RLIMIT_AS` (`FHOST_VIDEO_MAX_MEMORY_MB = 768` MB), paired with `mem_limit: 1g` on the `app` service in `docker-compose.yml`.
+
+4. WhatsApp-compatible poster sizing.
+   - Filter normalizes display aspect ratio (SAR), caps dimensions at `1280×1280`, keeps width `>= 300 px`, and pads ultra-wide frames to at most a `4:1` ratio.
+   - If the JPEG exceeds `450,000` bytes and budget remains, it is re-encoded once at max dimension `960` (`-q:v 8`).
+   - If the final JPEG is `>= 580,000` bytes, it is discarded (`has_thumb: false`, `status: "partial"`).
+   - Thumbnail dimensions are read directly from JPEG SOF markers (`0xFFC0`–`0xFFC2`) in Python.
+
+5. Statuses and caching.
+   - `ok`: metadata and poster cached permanently.
+   - `partial`: valid metadata cached; poster skipped permanently (pixel cap) or with a `retry_after` cooldown (`FHOST_VIDEO_RETRY_COOLDOWN = 300` s) after a transient thumbnail error/timeout.
+   - `retry`: probe timed out before completing; cached with cooldown so subsequent requests do not stall.
+   - `failed`: corrupt or unsupported media with no valid video stream; cached permanently so `ffprobe` is skipped on repeat requests.
+   - `unavailable`: missing `ffmpeg`/`ffprobe` or unwritable cache directory; never cached.
+   - `busy`: global slots or per-video lock busy; never cached.
+
+### 3.5 Data minimization and retention cleanup
 
 `cleanup.py` runs two phases:
 
 1. Disk retention (`cleanup_expired`).
    Scans `data/up/` and computes each file's maximum retention age from the cubic decay formula.
    Deletes expired storage payloads.
-   Deletes `.csv-index` files whose SHA-256 payload is gone.
+   Prunes orphaned cache files in both `.csv-index/` and `.video-meta/` safely:
+   - Skips subdirectories such as `.slots/`.
+   - Preserves in-flight temporary files containing `.tmp-` for a `15`-minute grace period (`900` s).
+   - Re-checks on disk that the corresponding `data/up/<sha256>` payload does not exist right before deleting any cache file, preventing races with concurrent uploads.
 
 2. Database row pruning and IP scrubbing (`prune_rows`).
    Before deleting or changing a row, it checks disk again with `target_file.is_file()` so a concurrent upload is not raced (TOCTOU).
@@ -273,12 +323,13 @@ erDiagram
 2. MIME detection. `python-magic` (`libmagic`) reads bytes from the file. A spoofed HTTP `Content-Type` is ignored.
 3. Upload vs preview vs download. Detected Windows executables and Java class/archive files, plus `.exe`/`.jar`/`.class` names, are rejected. JARs detected as ZIP may be accepted under another filename; archive entries are not inspected. HTML (including MHTML), SVG, XML, and JavaScript (including `.mjs`/`.cjs`) download as `application/octet-stream` attachments with `nosniff` and a restrictive CSP. CSV previews take precedence over detected MIME and display cells as text; their downloads still apply the MIME policy. Markdown with embedded HTML is sanitized, but an HTML document named `.md` stays download-only even with a leading BOM, whitespace, or HTML comments. Raster images preview from `/raw/` (`Content-Disposition: inline`); PDFs are served inline at their own URL using the browser's native viewer. Preview pages use relative URLs so media loads over whatever scheme served the page. This does not scan for malware.
 4. HTML sanitization. Markdown rendering uses `bleach` to allow tags such as `<p>`, `<h1>`-`<h6>`, `<code>`, `<pre>`, `<table>`, `<a>`, and `<img>`, and to strip scripts and other unsafe tags.
-5. Security headers. Every response includes `X-Content-Type-Options: nosniff`. Downloads use `Content-Disposition: attachment`. Filename parameters escape quotes and backslashes, remove CR/LF, and use UTF-8 `filename*` with an ASCII fallback for non-ASCII names.
-6. Audit logging. `file_audit` records moderation and cleanup actions. It does not store uploader IP addresses, query parameters, or other personal data.
-7. Disabled features.
+5. Security headers and caching. Every response includes `X-Content-Type-Options: nosniff`. Public file, preview, and media responses send `X-Robots-Tag: noindex`, and `robots.txt` allows non-search link-preview bots while excluding `Applebot` (both are advisory hints, not access control). Downloads use `Content-Disposition: attachment`. Filename parameters escape quotes and backslashes, remove CR/LF, and use UTF-8 `filename*` with an ASCII fallback for non-ASCII names. `/thumb/` serves posters with `Cache-Control: public, no-cache` so moderated videos return `451` immediately upon revalidation (note that third-party messaging platforms may retain independent cached copies outside `0x0`'s control).
+6. Subprocess safety. `ffprobe` and `ffmpeg` run via argument lists (`shell=False`, `stdin=subprocess.DEVNULL`), restrict protocols with `-protocol_whitelist file`, and only receive server-generated SHA-256 storage paths—never user filenames or MIME strings. Concurrency caps, wall-clock deadlines, thread limits, pixel caps, `RLIMIT_AS`, and container `mem_limit: 1g` bound resource consumption.
+7. Audit logging. `file_audit` records moderation and cleanup actions. It does not store uploader IP addresses, query parameters, or other personal data.
+8. Disabled features.
    Remote URL fetching (`url=` parameter) is off, which removes SSRF from that path.
    Generic URL shortening is off.
-8. Container isolation. uWSGI runs as user `app` (UID/GID 1000). PostgreSQL port `5432` is internal to the Docker network.
+9. Container isolation. uWSGI runs as user `app` (UID/GID 1000). PostgreSQL port `5432` is internal to the Docker network.
 
 ---
 
@@ -291,6 +342,8 @@ erDiagram
 | Legacy token phase-out | HTTP 301 to the 64-hex canonical URL | Existing shared links keep working. After those files expire and are pruned, the tokens go away. | Break old links, or look up both forms forever with no redirect. |
 | Data minimization | Prune expired DB rows and scrub moderated IPs | Stops unbounded growth of `addr` and filenames. The table moves toward tokenless canonical rows. | Keep DB rows forever (PII retained, table grows without bound). |
 | CSV table preview | Virtualized HTML grid with on-disk scan index | Only on-screen cells are drawn. Tiles come from `GET /csv/`. The scan index avoids re-parsing the whole file per tile. | Full in-page table, or load the entire CSV into JS (memory and DOM exhaustion on large files). |
-| Video preview | Native HTML5 `<video>` player pointing at `/download/` | No extra JS. Flask 3.1 `send_file` handles `Range` / `206`. | Video.js or a CDN player (extra dependency). |
+| Video preview | Native HTML5 `<video>` player pointing at `/raw/`, with optional `/thumb/` poster and OG/Twitter tags | No extra JS or transcoding. Flask 3.1 `send_from_directory` handles `Range` / `206`. Rich unfurls work best-effort across chat clients while preserving direct playback. | Video.js / CDN player, or server-side transcoding. |
+| Video metadata & thumbnails | On-demand `ffmpeg`/`ffprobe` with non-blocking locks, `.video-meta/` cache, and resource limits | Keeps extraction strictly optional and bounded (`2` of `8` worker slots, `4.0s` deadline, `RLIMIT_AS` + `mem_limit: 1g`) with no extra queue/worker service. | Redis/Celery background workers, or blocking extraction on every request. |
+| Crawler policy | Allowlisted preview bots in `robots.txt` (excluding `Applebot`) + `X-Robots-Tag: noindex` | Enables chat link unfurling while discouraging search indexing across engines including Apple's. | Blanket `Disallow: /` (blocks unfurling) or allowing search bots like `Applebot`. |
 | Markdown and diagram preview | Server-side Python-Markdown + Bleach, client-side Mermaid.js 10.9.1 | HTML is built on the server and sanitized. Mermaid runs in the browser for ` ```mermaid ` blocks. | Full client-side markdown parsing, or Puppeteer on the server for diagrams. |
 | Web server | uWSGI HTTP socket mapped to host port `8081` | One container stack. Put Nginx, Caddy, Cloudflare, or Traefik in front for TLS. | Nginx inside Compose (extra config when a host reverse proxy already exists). |

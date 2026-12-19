@@ -16,7 +16,7 @@ A self-hosted file host based on [0x0 / The Null Pointer](https://0x0.st). It ru
 - Browser previews:
   - Markdown (`.md`): server-rendered Markdown with Bleach HTML sanitization, tables, and client-side Mermaid diagrams.
   - CSV (`.csv`): virtualized table grid with on-disk block seeking (`.csv-index`), row and column jump boxes, adaptive column widths, and a paginated JSON tile/cell API (`GET /csv/`).
-  - Video (`video/*`): HTML5 `<video>` player with HTTP byte-range seeking (`206 Partial Content`).
+  - Video (`video/*`): HTML5 `<video>` player with `playsinline`, fallback download link, Open Graph / Twitter Card embed metadata, and on-demand JPEG poster thumbnails via `ffmpeg`/`ffprobe` (best-effort compatibility across Discord, WhatsApp, Telegram, Slack, X, and similar clients). Bytes stream inline from `/raw/` with HTTP byte-range seeking (`206 Partial Content`).
   - Raster images (`image/*` except SVG): `<img>` preview. Bytes are served inline from `/raw/`.
   - PDF (`application/pdf`): served inline with `Content-Disposition: inline`, so the browser's built-in PDF viewer handles display and download.
   - Plain text (`text/*`): `<pre>` preview.
@@ -29,7 +29,7 @@ A self-hosted file host based on [0x0 / The Null Pointer](https://0x0.st). It ru
   - Detected Windows executables and Java class/archive files, plus `.exe`/`.jar`/`.class` filenames, return `415 Unsupported Media Type`. A JAR detected as ZIP can be accepted if renamed; archive entries are not inspected.
   - HTML (including MHTML), SVG, XML, and JavaScript (including `.mjs`/`.cjs`) download as opaque attachments (`application/octet-stream`); they are not rendered as live pages. CSV cells and embedded HTML in Markdown are shown only through their safe previews.
   - Remote URL import and generic URL shortening are off.
-  - Responses include `X-Content-Type-Options: nosniff`.
+  - Responses include `X-Content-Type-Options: nosniff`. Public file, preview, and media responses also send `X-Robots-Tag: noindex`, and `robots.txt` allows non-search link-preview bots while excluding `Applebot` (both are advisory hints, not access control).
   - The app runs as user `app` (UID/GID 1000).
 
 ---
@@ -91,13 +91,14 @@ curl -F'file=@document.md;filename=architecture-spec.md' https://your-domain.exa
 - View / preview: `GET /<link><ext>` (for example `https://your-domain.example/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.md`)
   - `.md` files render a sanitized Markdown preview with Mermaid diagrams and a Download link. HTML documents named `.md` stay download-only.
   - `.csv` files render a virtualized CSV table preview with jump boxes and a Download link, even when libmagic detects HTML in a cell.
-  - `video/*` files render an HTML5 video preview.
+  - `video/*` files render an HTML5 video preview with `playsinline`, a fallback download message, Open Graph / Twitter Card embed metadata, and an optional on-demand poster thumbnail.
   - Raster images render an `<img>` preview (SVG stays download-only).
   - PDFs open directly in the browser's built-in PDF viewer (inline bytes, viewer supplies its own download button).
   - `text/*` files render a plain text preview.
   - Other binaries download as attachments.
-- Inline media: `GET /raw/<link><ext>` returns image bytes with `Content-Disposition: inline` for the `<img>` preview tag. PDFs are served inline at their own URL instead. HTML/SVG/XML/JavaScript are not served here.
+- Inline media: `GET /raw/<link><ext>` returns raster image and video bytes with `Content-Disposition: inline` for preview tags (`<img>` and `<video>`). Video requests support HTTP `Range` (`206 Partial Content`). PDFs are served inline at their own URL instead. HTML/SVG/XML/JavaScript are not served here.
   - Legacy URLs (`GET /<token><ext>`) return `301 Moved Permanently` to the canonical link.
+- Video poster thumbnails: `GET /thumb/<link><ext>/poster.jpg` serves the cached JPEG poster extracted for a video upload with `Cache-Control: public, no-cache` (requires revalidation so moderated videos return `451` immediately).
 - Forced download: `GET /download/<link><ext>` (for example `https://your-domain.example/download/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.md`)
   - Skips preview pages and sends the file with the original filename in `Content-Disposition`.
 - CSV data tiles: `GET /csv/<link><ext>?rb=0&cb=0` (or `?r=0&c=0` for one cell)
@@ -119,6 +120,12 @@ See [API documentation](docs/api.md).
 | `MAX_SIZE_MB` | `512` | Max upload size in megabytes |
 | `PREFERRED_URL_SCHEME`| `https` | URL scheme used for generated public links |
 | `FHOST_TOKEN_LENGTH` | `12` | Length of generated legacy random tokens |
+| `FHOST_SITE_NAME` | `request.host` | Shown in `og:site_name` on video embed cards. |
+| `FHOST_EMBED_COLOR` | `#1d9bf0` | Hex accent color (`#RRGGBB`) for `theme-color` on video embed cards. Invalid values fall back to `#1d9bf0`. |
+| `FHOST_VIDEO_EXTRACT_CONCURRENCY` | `2` | Max concurrent `ffmpeg`/`ffprobe` extractions across all uWSGI workers. |
+| `FHOST_VIDEO_EXTRACT_BUDGET` | `4.0` | Total wall-clock seconds budget per uncached video extraction request. |
+| `FHOST_VIDEO_MAX_MEMORY_MB` | `768` | `RLIMIT_AS` memory cap (MB) per `ffmpeg`/`ffprobe` subprocess. |
+| `FHOST_VIDEO_RETRY_COOLDOWN` | `300` | Seconds before retrying a transiently timed-out video extraction. |
 
 ---
 
@@ -132,7 +139,7 @@ docker compose --profile maintenance run --rm cleanup
 
 The maintenance worker:
 
-1. Disk retention (`cleanup_expired`). Deletes expired payloads from disk and leftover `.csv-index` files.
+1. Disk retention (`cleanup_expired`). Deletes expired payloads from disk and leftover `.csv-index/` and `.video-meta/` cache files.
 2. Database minimization (`prune_rows`). Deletes rows for unmoderated expired files, sets `addr = NULL` on moderated records, and writes events without IP addresses to `file_audit`.
 
 See the [operations runbook](docs/runbook.md) for cron / systemd timers, backups, audit queries, secret rotation, and Nginx / Caddy templates.
