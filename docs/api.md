@@ -11,7 +11,9 @@ This is the HTTP API for the 0x0-dockerized file host.
 - Legacy 12-character tokens return HTTP 301 to the canonical HMAC URL.
 - Browser previews for Markdown (`.md`), CSV (`.csv`), video (`video/*`), raster images, PDFs, and plain text (`text/*`).
 - `/download/` keeps the original filename.
-- `/raw/` serves raster image bytes inline for the `<img>` preview tag.
+- `/raw/` serves raster image and video bytes inline for preview tags (`<img>` and `<video>`).
+- `/thumb/` serves cached JPEG poster thumbnails for video previews.
+- Public file, preview, and media responses send `X-Robots-Tag: noindex`.
 - Identical bytes, extension, and filename reuse the existing link and refresh retention.
 - Retention follows a size curve. Cleanup prunes database rows and writes audit rows without IP addresses.
 
@@ -131,7 +133,7 @@ flowchart TD
     ROUTE -- ".csv extension (first)" --> CSV["Render CSV Table Preview\n(Virtualized Grid + /csv/ Tiles)"]
     ROUTE -- "Download-only MIME or extension" --> DLONLY["Opaque octet-stream attachment\n(CSP sandbox, never live render)"]
     ROUTE -- ".md, not download-only" --> MD["Render Markdown Preview\n(HTML + Mermaid.js + Download Link)"]
-    ROUTE -- "video/* MIME" --> VID["Render Video Player Preview\n(HTML5 <video> + Download Link)"]
+    ROUTE -- "video/* MIME" --> VID["Render Video Player Preview\n(HTML5 <video> + /raw/ + /thumb/)"]
     ROUTE -- "raster image/*" --> IMG["Render Image Preview\n(<img> + /raw/ inline bytes)"]
     ROUTE -- "application/pdf" --> PDF["Serve PDF Inline\n(native viewer + its download button)"]
     ROUTE -- "text/* MIME" --> TXT["Render Plain Text Preview\n(<pre> + Download Link)"]
@@ -165,10 +167,13 @@ flowchart TD
    Sets `X-Content-Type-Options: nosniff`.
 
 4. Video preview (`video/*` files).
-   Renders a page with a native `<video controls preload="metadata">` player.
-   A Download link at the top points to `/download/<link><extension>`.
-   The player source is `/download/<link><extension>`, which accepts HTTP Range requests (`206 Partial Content`).
-   Sets `X-Content-Type-Options: nosniff`.
+   Renders `video_preview.html` with a native `<video controls playsinline preload="metadata">` player constrained with `max-height: 80vh; object-fit: contain;`.
+   The player source is `/raw/<link><extension>`, which streams video inline with HTTP Range support (`206 Partial Content`).
+   When a poster thumbnail is available, the `<video>` element sets `poster="/thumb/<link><extension>/poster.jpg"`.
+   Displays the original filename, available stats (size, duration, and resolution joined with `·`), a top Download link, and a fallback download message if native playback fails.
+   Includes Open Graph (`og:type="video.other"`, `og:site_name`, `og:url`, `og:title`, `og:description`, `og:video*`, and `og:image*` when a poster exists) and Twitter Card (`summary_large_image` with a poster, or `summary` without one) metadata, plus `theme-color`.
+   If metadata/thumbnail extraction is busy, times out, or `ffmpeg`/`ffprobe` is unavailable, the route degrades immediately to a basic `200 OK` preview without blocking.
+   Sets `X-Content-Type-Options: nosniff` and `X-Robots-Tag: noindex`.
 
 5. Raster image preview (`image/*` except SVG).
    Renders `image_preview.html` with an `<img>` whose `src` is `/raw/<link><extension>` (`Content-Disposition: inline`).
@@ -241,7 +246,57 @@ Saves the file as `project-overview.md`.
 
 ---
 
-### 4. CSV preview tiles and cell data
+### 4. Inline media (raster images and videos)
+
+Serve raster image or video bytes inline for preview pages and embedded players.
+
+- **URL:** `/raw/<link><extension>`
+- **Method:** `GET`, `HEAD`
+
+#### Behavior
+- Serves raster images (`image/*` except SVG) and videos (`video/*`).
+- Returns `404 Not Found` for download-only types (HTML, SVG, XML, JavaScript) and all other MIME types.
+- Legacy 12-character tokens return `301 Moved Permanently` to the canonical `/raw/<link><extension>` URL (or `451` if moderated, `404` if missing).
+- Supports HTTP `Range` (`206 Partial Content`), returns `416 Range Not Satisfiable` for invalid ranges, and supports `HEAD` with matching headers and an empty body.
+- Never invokes metadata or thumbnail extraction.
+
+#### Response headers
+| Header | Value | Description |
+|---|---|---|
+| `Content-Type` | Stored MIME | Original detected MIME type of the image or video. |
+| `Content-Disposition` | `inline; filename="<original_filename>"` | Serves bytes inline for browser playback and display. |
+| `Accept-Ranges` | `bytes` | Supports byte-range seeking. |
+| `X-Content-Type-Options` | `nosniff` | Stops the browser from MIME sniffing. |
+| `X-Robots-Tag` | `noindex` | Advisory header discouraging search indexing. |
+
+---
+
+### 5. Video poster thumbnail
+
+Serve the cached JPEG poster frame generated on-demand for a video upload.
+
+- **URL:** `/thumb/<link><extension>/poster.jpg`
+- **Method:** `GET`
+
+#### Behavior
+- Unknown link, missing payload, non-video file, download-only file, missing poster, or an invalid trailing path segment (only `poster.jpg` or no extra segment is accepted) returns `404 Not Found`.
+- Removed/moderated videos return `451 Unavailable For Legal Reasons` with no redirect.
+- Legacy 12-character tokens return `301 Moved Permanently` to the canonical `/thumb/<link><extension>/poster.jpg` URL.
+- If all extraction slots or the per-video extraction lock are currently busy, returns `503 Service Unavailable` with `Retry-After: 5` and `Cache-Control: no-store`.
+- Uses conditional revalidation (`ETag` / `Last-Modified`), returning `304 Not Modified` for unchanged active posters.
+
+#### Response headers
+| Header | Value | Description |
+|---|---|---|
+| `Content-Type` | `image/jpeg` | Extracted poster image. |
+| `Content-Disposition` | `inline; filename="poster.jpg"` | Displays inline as an image. |
+| `Cache-Control` | `public, no-cache` | Requires revalidation so moderated videos return `451` immediately. |
+| `X-Content-Type-Options` | `nosniff` | Stops the browser from MIME sniffing. |
+| `X-Robots-Tag` | `noindex` | Advisory header discouraging search indexing. |
+
+---
+
+### 6. CSV preview tiles and cell data
 
 JSON for the CSV table preview. Only `.csv` files; other types return HTTP 404. Legacy tokens return 301.
 
@@ -292,7 +347,7 @@ Responses include `X-Content-Type-Options: nosniff` and `Content-Type: applicati
 
 ---
 
-### 5. Service landing page
+### 7. Service landing page
 
 Maximum upload size, retention formula, and blacklist rules in plain ASCII.
 
@@ -302,17 +357,41 @@ Maximum upload size, retention formula, and blacklist rules in plain ASCII.
 
 ---
 
-### 6. Search engine exclusion
+### 8. Crawler policy
 
-Tells crawlers not to index hosted files.
+Keeps `User-agent: *` / `Disallow: /` while allowing non-search link-preview crawlers only. `Applebot` is intentionally excluded because it enables search discoverability across Apple services.
 
 - **URL:** `/robots.txt`
 - **Method:** `GET`
+- **Content-Type:** `text/plain; charset=utf-8`
 - **Response:**
   ```text
+  User-agent: Discordbot
+  Allow: /
+
+  User-agent: WhatsApp
+  Allow: /
+
+  User-agent: TelegramBot
+  Allow: /
+
+  User-agent: Twitterbot
+  Allow: /
+
+  User-agent: facebookexternalhit
+  Allow: /
+
+  User-agent: LinkedInBot
+  Allow: /
+
+  User-agent: Embedly
+  Allow: /
+
   User-agent: *
   Disallow: /
   ```
+
+Slack's crawler documentation explicitly states that Slackbots do not honor `robots.txt`. Public file, preview, and media responses (`/<path>`, `/raw/`, `/thumb/`, `/download/`) also send `X-Robots-Tag: noindex`. Both `robots.txt` and `X-Robots-Tag` are advisory hints, not access control.
 
 ---
 
@@ -330,6 +409,7 @@ Tells crawlers not to index hosted files.
 | `414 URI Too Long` | URI too long | Request URL exceeds `MAX_URL_LENGTH` (4096 bytes). |
 | `415 Unsupported Media Type` | Unsupported media type | Uploaded file is a Windows executable or Java class/archive (`FHOST_MIME_BLACKLIST` or `.exe`/`.jar`/`.class`). |
 | `451 Unavailable For Legal Reasons` | Blocked content | File marked as `removed`, client IP in `FHOST_UPLOAD_BLACKLIST`, or re-upload of removed content. |
+| `503 Service Unavailable` | Extraction busy | All video extraction slots or the per-video lock are busy on `/thumb/`; includes `Retry-After: 5`. |
 
 ---
 

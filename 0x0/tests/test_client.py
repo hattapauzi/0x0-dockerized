@@ -5,6 +5,12 @@ import sys
 import importlib
 import json
 import re
+import errno
+import shutil
+import subprocess
+import threading
+import time
+from html.parser import HTMLParser
 from urllib.parse import urlparse
 from werkzeug.http import parse_options_header
 from zipfile import ZipFile
@@ -965,7 +971,7 @@ def test_video_upload_renders_player_preview_with_download_link(client):
     assert '<a href="/download/' in preview_html
     assert ">Download</a>" in preview_html
     assert "<video controls" in preview_html
-    assert '<source src="/download/' in preview_html
+    assert '<source src="/raw/' in preview_html
     assert 'type="video/mp4"' in preview_html
 
     download = client.get(get_download_path(preview_html))
@@ -1548,6 +1554,8 @@ def test_cleanup_deletes_orphan_csv_index(client):
     tmp = index_dir / "deadbeef.tmp-1-2"
     orphan.write_bytes(b"x")
     tmp.write_bytes(b"y")
+    stale = time.time() - 1000
+    os.utime(tmp, (stale, stale))
     cleanup_mod.cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"])
     assert not orphan.exists()
     assert not tmp.exists()
@@ -1716,3 +1724,1183 @@ def test_migration_fail_closed_without_secret():
 
 
 
+
+
+# =============================================================================
+# Video Embed Preview (Rev 2) Acceptance Tests
+# =============================================================================
+
+
+class _MetaTagParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.meta = {}
+        self.all_meta = []
+        self.title = ""
+        self._in_title = False
+        self.h1 = ""
+        self._in_h1 = False
+        self.video_attrs = None
+        self.source_attrs = None
+
+    def handle_starttag(self, tag, attrs):
+        attrs_d = dict(attrs)
+        if tag == "meta":
+            key = attrs_d.get("property") or attrs_d.get("name")
+            val = attrs_d.get("content")
+            if key is not None:
+                self.meta[key] = val
+                self.all_meta.append((key, val))
+        elif tag == "title":
+            self._in_title = True
+        elif tag == "h1":
+            self._in_h1 = True
+        elif tag == "video":
+            self.video_attrs = attrs_d
+        elif tag == "source" and self.source_attrs is None:
+            self.source_attrs = attrs_d
+
+    def handle_endtag(self, tag):
+        if tag == "title":
+            self._in_title = False
+        elif tag == "h1":
+            self._in_h1 = False
+
+    def handle_data(self, data):
+        if self._in_title:
+            self.title += data
+        if self._in_h1:
+            self.h1 += data
+
+
+def _parse_video_html(html):
+    parser = _MetaTagParser()
+    parser.feed(html)
+    return parser
+
+
+def _make_minimal_jpeg(width, height, total_size=None, sof_marker=0xC0, ff_fill=0):
+    import struct
+
+    sof_payload = struct.pack(">BHHB", 8, height, width, 3) + b"\x01\x11\x00\x02\x11\x01\x03\x11\x01"
+    sof_seg = b"\xff" + (b"\xff" * ff_fill) + bytes([sof_marker]) + struct.pack(">H", len(sof_payload) + 2) + sof_payload
+    sos_seg = b"\xff\xda\x00\x08\x01\x01\x00\x00\x3f\x00"
+    data = b"\xff\xd8" + sof_seg + sos_seg + b"\x00\xff\xd9"
+    if total_size is not None and len(data) < total_size:
+        pad_len = total_size - len(data)
+        data = b"\xff\xd8" + sof_seg + sos_seg + (b"\x00" * (pad_len + 1)) + b"\xff\xd9"
+    return data
+
+
+def _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42", filename="clip.mp4"):
+    rv = client.post(
+        "/",
+        buffered=True,
+        content_type="multipart/form-data",
+        data={"file": (BytesIO(data), filename)},
+    )
+    assert rv.status_code == 200
+    preview_path = get_uploaded_path(rv)
+    link = preview_path.split(".", 1)[0]
+    with app.app_context():
+        f = File.query.filter_by(link=link).one()
+        sha = f.sha256
+    return preview_path, link, sha
+
+
+def _make_ffprobe_json(width=1920, height=1080, duration=42.3, sar="1:1", rotation=None, tag_rotate=None):
+    stream = {
+        "width": width,
+        "height": height,
+        "sample_aspect_ratio": sar,
+        "duration": str(duration),
+    }
+    if rotation is not None:
+        stream["side_data_list"] = [{"rotation": rotation}]
+    if tag_rotate is not None:
+        stream["tags"] = {"rotate": str(tag_rotate)}
+    return json.dumps({"streams": [stream], "format": {"duration": str(duration)}})
+
+
+def _mock_video_subprocess(monkeypatch, probe_stdout=None, probe_rc=0, thumb_bytes=None, on_ffprobe=None, on_ffmpeg=None):
+    import fhost
+
+    if probe_stdout is None:
+        probe_stdout = _make_ffprobe_json()
+    if thumb_bytes is None:
+        thumb_bytes = _make_minimal_jpeg(1280, 720)
+
+    def fake_run(cmd, **kwargs):
+        exe = os.path.basename(cmd[0])
+        if exe == "ffprobe":
+            if on_ffprobe:
+                res = on_ffprobe(cmd, kwargs)
+                if res is not None:
+                    return res
+            return subprocess.CompletedProcess(cmd, probe_rc, stdout=probe_stdout, stderr="")
+        if exe == "ffmpeg":
+            if on_ffmpeg:
+                res = on_ffmpeg(cmd, kwargs)
+                if res is not None:
+                    return res
+            Path(cmd[-1]).write_bytes(thumb_bytes)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise AssertionError(f"Unexpected command: {cmd}")
+
+    monkeypatch.setattr(fhost.subprocess, "run", fake_run)
+
+
+# --- 1. OG / Twitter tags, XSS, embed color, runtime None config ---
+
+
+def test_video_preview_og_twitter_tags_with_poster(client, monkeypatch):
+    payload = b"\x00\x00\x00\x18ftypmp42" + b"A" * 2048
+    preview_path, _link, _sha = _upload_video(client, data=payload, filename="demo.mp4")
+    _mock_video_subprocess(
+        monkeypatch,
+        probe_stdout=_make_ffprobe_json(width=1920, height=1080, duration=42.3),
+        thumb_bytes=_make_minimal_jpeg(1280, 720),
+    )
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    assert resp.headers["X-Content-Type-Options"] == "nosniff"
+    assert resp.headers["X-Robots-Tag"] == "noindex"
+
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    meta = parsed.meta
+
+    assert meta["og:type"] == "video.other"
+    assert meta["og:site_name"] == "localhost"
+    assert meta["og:url"] == f"https://localhost/{preview_path}"
+    assert meta["og:title"] == "demo.mp4"
+    assert meta["og:description"] == "2.0 KB \u00b7 0:42 \u00b7 1920\u00d71080"
+    assert meta["theme-color"] == "#1d9bf0"
+
+    assert meta["og:video"] == f"https://localhost/raw/{preview_path}"
+    assert meta["og:video:url"] == f"https://localhost/raw/{preview_path}"
+    assert meta["og:video:secure_url"] == f"https://localhost/raw/{preview_path}"
+    assert meta["og:video:type"] == "video/mp4"
+    assert meta["og:video:width"] == "1920"
+    assert meta["og:video:height"] == "1080"
+
+    assert meta["og:image"] == f"https://localhost/thumb/{preview_path}/poster.jpg"
+    assert meta["og:image:type"] == "image/jpeg"
+    assert meta["og:image:width"] == "1280"
+    assert meta["og:image:height"] == "720"
+
+    assert meta["twitter:card"] == "summary_large_image"
+    assert meta["twitter:image"] == f"https://localhost/thumb/{preview_path}/poster.jpg"
+    assert meta["twitter:title"] == "demo.mp4"
+    assert meta["twitter:description"] == "2.0 KB \u00b7 0:42 \u00b7 1920\u00d71080"
+    assert "twitter:player" not in meta
+
+    # All OG/Twitter URLs are absolute https:// while video/poster elements are relative
+    for url_key in ("og:url", "og:video", "og:video:url", "og:video:secure_url", "og:image", "twitter:image"):
+        assert meta[url_key].startswith("https://"), f"{url_key} not https: {meta[url_key]}"
+    assert parsed.source_attrs["src"] == f"/raw/{preview_path}"
+    assert parsed.video_attrs["poster"] == f"/thumb/{preview_path}/poster.jpg"
+
+
+@pytest.mark.parametrize("mode", ["partial", "failed", "unavailable"])
+def test_video_preview_without_poster_uses_summary_card(client, monkeypatch, mode):
+    preview_path, _link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42" + mode.encode())
+
+    if mode == "partial":
+        def thumb_timeout(cmd, kwargs):
+            raise subprocess.TimeoutExpired(cmd, timeout=1.0)
+        _mock_video_subprocess(
+            monkeypatch,
+            probe_stdout=_make_ffprobe_json(width=1280, height=720, duration=15.0),
+            on_ffmpeg=thumb_timeout,
+        )
+    elif mode == "failed":
+        _mock_video_subprocess(monkeypatch, probe_rc=1, probe_stdout="")
+    else:
+        def missing(cmd, kwargs):
+            raise FileNotFoundError("ffprobe")
+        _mock_video_subprocess(monkeypatch, on_ffprobe=missing)
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    meta = parsed.meta
+
+    assert meta["twitter:card"] == "summary"
+    assert "og:image" not in meta
+    assert "twitter:image" not in meta
+    assert "poster" not in parsed.video_attrs
+    if mode == "partial":
+        assert meta["og:video:width"] == "1280"
+        assert meta["og:video:height"] == "720"
+        assert "0:15" in meta["og:description"]
+        assert "1280\u00d7720" in meta["og:description"]
+
+
+def test_video_preview_escapes_xss_filename(client, monkeypatch):
+    evil_name = '"><script>alert(1)</script>.mp4'
+    preview_path, link, _sha = _upload_video(client, filename="safe.mp4")
+    with app.app_context():
+        f = File.query.filter_by(link=link).one()
+        f.original_name = evil_name
+        db.session.commit()
+    _mock_video_subprocess(monkeypatch)
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+
+    assert "<script>alert(1)</script>" not in html
+    escaped = "&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;.mp4"
+    assert f"<title>{escaped}</title>" in html
+    assert f'<meta property="og:title" content="{escaped}">' in html
+    assert f'<meta name="twitter:title" content="{escaped}">' in html
+    assert f"<h1>{escaped}</h1>" in html
+
+    # Also test full upload path with a quote-free/slash-free XSS payload
+    upload_evil = "<img src=x onerror=alert(1)>.mp4"
+    up_path, _up_link, _up_sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42xss", filename=upload_evil)
+    up_resp = client.get(up_path)
+    assert up_resp.status_code == 200
+    up_html = up_resp.get_data(as_text=True)
+    assert "<img src=x" not in up_html
+    up_escaped = "&lt;img src=x onerror=alert(1)&gt;.mp4"
+    assert f"<title>{up_escaped}</title>" in up_html
+    assert f'<meta property="og:title" content="{up_escaped}">' in up_html
+    assert f'<meta name="twitter:title" content="{up_escaped}">' in up_html
+    assert f"<h1>{up_escaped}</h1>" in up_html
+
+
+@pytest.mark.parametrize(
+    "configured,expected",
+    [
+        ("#1d9bf0\n", "#1d9bf0"),
+        ("red", "#1d9bf0"),
+        (None, "#1d9bf0"),
+        ("#12345", "#1d9bf0"),
+        ("#gggggg", "#1d9bf0"),
+        ("", "#1d9bf0"),
+        ("#ff00aa", "#ff00aa"),
+    ],
+)
+def test_video_preview_embed_color_validation_and_site_name(client, monkeypatch, configured, expected):
+    preview_path, _link, _sha = _upload_video(client)
+    _mock_video_subprocess(monkeypatch)
+    app.config["FHOST_EMBED_COLOR"] = configured
+    app.config["FHOST_SITE_NAME"] = "My Drop Box"
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["theme-color"] == expected
+    assert parsed.meta["og:site_name"] == "My Drop Box"
+
+
+def test_video_preview_none_runtime_config_does_not_500(client, monkeypatch):
+    preview_path, _link, _sha = _upload_video(client)
+    _mock_video_subprocess(monkeypatch)
+    app.config["FHOST_VIDEO_EXTRACT_CONCURRENCY"] = None
+    app.config["FHOST_VIDEO_EXTRACT_BUDGET"] = None
+    app.config["FHOST_VIDEO_RETRY_COOLDOWN"] = None
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["og:image"].endswith("/poster.jpg")
+
+
+# --- 2. Mobile & browser usability ---
+
+
+def test_video_preview_mobile_usability_markup(client, monkeypatch):
+    preview_path, _link, _sha = _upload_video(client, filename="portrait.mp4")
+    _mock_video_subprocess(monkeypatch)
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    html = resp.get_data(as_text=True)
+
+    assert "playsinline" in html
+    assert "max-height: 80vh" in html
+    assert "object-fit: contain" in html
+    assert "<h1>portrait.mp4</h1>" in html
+    assert '<p class="meta">' in html
+    assert f"Can't play this video? <a href=\"/download/{preview_path}\">" in html
+
+
+# --- 3. Concurrency (real threads + real fcntl.flock) ---
+
+
+def test_video_concurrent_requests_single_video_extracts_once(client, monkeypatch):
+    preview_path, _link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42conc1")
+    count_lock = threading.Lock()
+    extraction_count = 0
+    in_flight = threading.Event()
+    release = threading.Event()
+
+    def on_ffprobe(cmd, kwargs):
+        nonlocal extraction_count
+        with count_lock:
+            extraction_count += 1
+        in_flight.set()
+        release.wait(timeout=5.0)
+        return subprocess.CompletedProcess(cmd, 0, stdout=_make_ffprobe_json(), stderr="")
+
+    _mock_video_subprocess(monkeypatch, on_ffprobe=on_ffprobe)
+
+    results = {}
+
+    def fetch(idx):
+        with app.test_client() as c:
+            r = c.get(preview_path)
+            results[idx] = (r.status_code, r.get_data(as_text=True))
+
+    t0 = threading.Thread(target=fetch, args=(0,))
+    t0.start()
+    assert in_flight.wait(timeout=5.0), "First request did not enter ffprobe"
+
+    others = [threading.Thread(target=fetch, args=(i,)) for i in range(1, 8)]
+    for t in others:
+        t.start()
+    for t in others:
+        t.join(timeout=3.0)
+        assert not t.is_alive(), "Concurrent request blocked on lock!"
+
+    release.set()
+    t0.join(timeout=5.0)
+    assert not t0.is_alive()
+
+    assert extraction_count == 1
+    assert len(results) == 8
+    for idx in range(8):
+        status, html = results[idx]
+        assert status == 200
+        parsed = _parse_video_html(html)
+        if idx == 0:
+            assert "og:image" in parsed.meta
+        else:
+            assert "og:image" not in parsed.meta
+            assert parsed.meta["twitter:card"] == "summary"
+
+
+def test_video_concurrent_requests_respect_slot_cap(client, monkeypatch):
+    app.config["FHOST_VIDEO_EXTRACT_CONCURRENCY"] = 2
+    vids = [_upload_video(client, data=b"\x00\x00\x00\x18ftypmp42slot" + str(i).encode()) for i in range(4)]
+
+    lock = threading.Lock()
+    in_flight = 0
+    max_in_flight = 0
+    both_busy = threading.Event()
+    release = threading.Event()
+
+    def on_ffprobe(cmd, kwargs):
+        nonlocal in_flight, max_in_flight
+        with lock:
+            in_flight += 1
+            if in_flight > max_in_flight:
+                max_in_flight = in_flight
+            if in_flight >= 2:
+                both_busy.set()
+        try:
+            release.wait(timeout=5.0)
+        finally:
+            with lock:
+                in_flight -= 1
+        return subprocess.CompletedProcess(cmd, 0, stdout=_make_ffprobe_json(), stderr="")
+
+    _mock_video_subprocess(monkeypatch, on_ffprobe=on_ffprobe)
+
+    holders = []
+    holder_statuses = {}
+
+    def hold_slot(idx, path):
+        with app.test_client() as c:
+            holder_statuses[idx] = c.get(path).status_code
+
+    for i in range(2):
+        t = threading.Thread(target=hold_slot, args=(i, vids[i][0]))
+        holders.append(t)
+        t.start()
+
+    assert both_busy.wait(timeout=5.0), "Failed to fill both extraction slots"
+
+    # Overflow preview returns 200 basic preview immediately
+    with app.test_client() as c:
+        overflow_preview = c.get(vids[2][0])
+        assert overflow_preview.status_code == 200
+        parsed = _parse_video_html(overflow_preview.get_data(as_text=True))
+        assert "og:image" not in parsed.meta
+
+        # Overflow /thumb/ returns 503 with Retry-After: 5 and Cache-Control: no-store
+        overflow_thumb = c.get(f"/thumb/{vids[3][0]}/poster.jpg")
+        assert overflow_thumb.status_code == 503
+        assert overflow_thumb.headers["Retry-After"] == "5"
+        assert overflow_thumb.headers["Cache-Control"] == "no-store"
+
+    release.set()
+    for t in holders:
+        t.join(timeout=5.0)
+        assert not t.is_alive()
+
+    assert holder_statuses == {0: 200, 1: 200}
+    assert max_in_flight == 2
+
+
+# --- 4. Failure modes & caching ---
+
+
+def test_video_probe_timeout_caches_retry_cooldown(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42timeout")
+    calls = {"probe": 0}
+    should_timeout = {"v": True}
+
+    def on_ffprobe(cmd, kwargs):
+        calls["probe"] += 1
+        if should_timeout["v"]:
+            raise subprocess.TimeoutExpired(cmd, timeout=2.0)
+        return subprocess.CompletedProcess(cmd, 0, stdout=_make_ffprobe_json(), stderr="")
+
+    _mock_video_subprocess(monkeypatch, on_ffprobe=on_ffprobe)
+
+    r1 = client.get(preview_path)
+    assert r1.status_code == 200
+    assert "og:image" not in _parse_video_html(r1.get_data(as_text=True)).meta
+    assert calls["probe"] == 1
+
+    meta_json = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.json"
+    cached = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert cached["status"] == "retry"
+    assert cached["has_thumb"] is False
+    assert cached["retry_after"] > time.time()
+
+    # Within cooldown -> skips ffprobe
+    r2 = client.get(preview_path)
+    assert r2.status_code == 200
+    assert calls["probe"] == 1
+
+    # Expire cooldown -> re-extraction runs and succeeds
+    cached["retry_after"] = time.time() - 10
+    meta_json.write_text(json.dumps(cached), encoding="utf-8")
+    should_timeout["v"] = False
+
+    r3 = client.get(preview_path)
+    assert r3.status_code == 200
+    assert calls["probe"] == 2
+    assert "og:image" in _parse_video_html(r3.get_data(as_text=True)).meta
+
+
+def test_video_probe_ok_thumb_timeout_caches_partial(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42ttimeout")
+
+    def on_ffmpeg(cmd, kwargs):
+        raise subprocess.TimeoutExpired(cmd, timeout=2.5)
+
+    _mock_video_subprocess(
+        monkeypatch,
+        probe_stdout=_make_ffprobe_json(width=1280, height=720, duration=95.0),
+        on_ffmpeg=on_ffmpeg,
+    )
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["og:video:width"] == "1280"
+    assert parsed.meta["og:video:height"] == "720"
+    assert "1:35" in parsed.meta["og:description"]
+    assert "1280\u00d7720" in parsed.meta["og:description"]
+    assert "og:image" not in parsed.meta
+    assert parsed.meta["twitter:card"] == "summary"
+
+    meta_json = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.json"
+    cached = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert cached["status"] == "partial"
+    assert cached["has_thumb"] is False
+    assert cached["retry_after"] > time.time()
+
+
+def test_video_corrupt_media_caches_failed(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42corrupt")
+    calls = {"probe": 0}
+
+    def on_ffprobe(cmd, kwargs):
+        calls["probe"] += 1
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="Invalid data")
+
+    _mock_video_subprocess(monkeypatch, on_ffprobe=on_ffprobe)
+
+    r1 = client.get(preview_path)
+    assert r1.status_code == 200
+    assert calls["probe"] == 1
+    meta_json = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.json"
+    cached = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert cached["status"] == "failed"
+    assert cached["has_thumb"] is False
+    assert "retry_after" not in cached
+
+    r2 = client.get(preview_path)
+    assert r2.status_code == 200
+    assert calls["probe"] == 1
+    assert client.get(f"/thumb/{preview_path}/poster.jpg").status_code == 404
+
+
+def test_video_missing_ffmpeg_does_not_cache(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42missing")
+
+    def on_ffprobe(cmd, kwargs):
+        raise FileNotFoundError("ffprobe")
+
+    _mock_video_subprocess(monkeypatch, on_ffprobe=on_ffprobe)
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    meta_json = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.json"
+    assert not meta_json.exists()
+
+
+def test_video_unwritable_cache_dir_graceful(client, monkeypatch):
+    preview_path, _link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42ro")
+    meta_dir = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    _mock_video_subprocess(monkeypatch)
+
+    orig_mkdir = Path.mkdir
+    chmod_applied = False
+    try:
+        if os.geteuid() == 0:
+            def deny_mkdir(self, *args, **kwargs):
+                if ".video-meta" in str(self):
+                    raise PermissionError(errno.EACCES, "Permission denied")
+                return orig_mkdir(self, *args, **kwargs)
+            monkeypatch.setattr(Path, "mkdir", deny_mkdir)
+        else:
+            os.chmod(meta_dir, 0o555)
+            chmod_applied = True
+
+        resp = client.get(preview_path)
+        assert resp.status_code == 200
+        assert client.get(f"/download/{preview_path}").status_code == 200
+        assert client.get(f"/raw/{preview_path}").status_code == 200
+    finally:
+        if chmod_applied:
+            os.chmod(meta_dir, 0o755)
+
+
+def test_video_enospc_during_poster_creation(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42enospc")
+
+    def on_ffmpeg(cmd, kwargs):
+        Path(cmd[-1]).write_bytes(b"partial")
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+    _mock_video_subprocess(monkeypatch, on_ffmpeg=on_ffmpeg)
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    meta_dir = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+    assert not (meta_dir / f"{sha}.json").exists()
+    assert not list(meta_dir.glob("*.tmp-*"))
+    assert client.get(f"/raw/{preview_path}").status_code == 200
+    assert client.get(f"/download/{preview_path}").status_code == 200
+
+
+def test_video_deleted_mid_extraction_returns_404(client, monkeypatch):
+    import fhost
+
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42del1")
+
+    def deleting_probe(fpath, timeout, preexec_fn):
+        fpath.unlink()
+        return "ok", {"width": 640, "height": 480, "raw_width": 640, "raw_height": 480, "duration": 2.0}
+
+    monkeypatch.setattr(fhost, "_probe_video", deleting_probe)
+    assert client.get(preview_path).status_code == 404
+    assert not (Path(app.config["FHOST_STORAGE_PATH"]) / sha).exists()
+
+    preview_path2, _link2, sha2 = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42del2")
+    assert client.get(f"/thumb/{preview_path2}/poster.jpg").status_code == 404
+    assert not (Path(app.config["FHOST_STORAGE_PATH"]) / sha2).exists()
+
+
+def test_video_corrupt_cache_json_regenerated(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42badjson")
+    meta_dir = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+    meta_dir.mkdir(parents=True, exist_ok=True)
+    meta_json = meta_dir / f"{sha}.json"
+    meta_json.write_text("{not valid json", encoding="utf-8")
+
+    _mock_video_subprocess(monkeypatch)
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert "og:image" in parsed.meta
+    data = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert data["status"] == "ok"
+    assert data["has_thumb"] is True
+
+
+@pytest.mark.parametrize("raw_w,raw_h", [(8193, 1080), (1080, 8193), (6000, 6000)])
+def test_video_oversized_skips_ffmpeg_permanent_partial(client, monkeypatch, raw_w, raw_h):
+    preview_path, _link, sha = _upload_video(
+        client, data=b"\x00\x00\x00\x18ftypmp42big" + f"{raw_w}x{raw_h}".encode(),
+    )
+    ffmpeg_called = {"n": 0}
+
+    def on_ffmpeg(cmd, kwargs):
+        ffmpeg_called["n"] += 1
+        raise AssertionError("ffmpeg must not be called for oversized input")
+
+    _mock_video_subprocess(
+        monkeypatch,
+        probe_stdout=_make_ffprobe_json(width=raw_w, height=raw_h, duration=5.0),
+        on_ffmpeg=on_ffmpeg,
+    )
+
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    assert ffmpeg_called["n"] == 0
+    meta_json = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.json"
+    cached = json.loads(meta_json.read_text(encoding="utf-8"))
+    assert cached["status"] == "partial"
+    assert cached["has_thumb"] is False
+    assert cached["width"] == raw_w
+    assert cached["height"] == raw_h
+    assert "retry_after" not in cached
+
+
+def test_video_whatsapp_size_cap_reencode_success(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42wacap1")
+    ffmpeg_cmds = []
+
+    def on_ffmpeg(cmd, kwargs):
+        ffmpeg_cmds.append(list(cmd))
+        size = 500_000 if len(ffmpeg_cmds) == 1 else 200_000
+        Path(cmd[-1]).write_bytes(_make_minimal_jpeg(960 if len(ffmpeg_cmds) > 1 else 1280, 720, total_size=size))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _mock_video_subprocess(monkeypatch, on_ffmpeg=on_ffmpeg)
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    assert len(ffmpeg_cmds) == 2
+    assert "min(960,iw)" in " ".join(ffmpeg_cmds[1])
+    assert "-q:v" in ffmpeg_cmds[1] and ffmpeg_cmds[1][ffmpeg_cmds[1].index("-q:v") + 1] == "8"
+
+    thumb_file = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.jpg"
+    assert thumb_file.is_file()
+    assert thumb_file.stat().st_size == 200_000
+    thumb_resp = client.get(f"/thumb/{preview_path}/poster.jpg")
+    assert thumb_resp.status_code == 200
+    assert len(thumb_resp.get_data()) == 200_000
+
+
+def test_video_whatsapp_reencode_failure_keeps_under_hard_max(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42wacap2")
+    calls = {"n": 0}
+
+    def on_ffmpeg(cmd, kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            Path(cmd[-1]).write_bytes(_make_minimal_jpeg(1280, 720, total_size=500_000))
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        raise OSError(errno.ENOMEM, "boom")
+
+    _mock_video_subprocess(monkeypatch, on_ffmpeg=on_ffmpeg)
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    assert calls["n"] == 2
+    meta_dir = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+    cached = json.loads((meta_dir / f"{sha}.json").read_text(encoding="utf-8"))
+    assert cached["status"] == "ok"
+    assert cached["has_thumb"] is True
+    assert (meta_dir / f"{sha}.jpg").stat().st_size == 500_000
+
+
+def test_video_whatsapp_over_hard_max_discarded(client, monkeypatch):
+    preview_path, _link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42wacap3")
+    calls = {"n": 0}
+
+    def on_ffmpeg(cmd, kwargs):
+        calls["n"] += 1
+        size = 600_000 if calls["n"] == 1 else 590_000
+        Path(cmd[-1]).write_bytes(_make_minimal_jpeg(1280, 720, total_size=size))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    _mock_video_subprocess(monkeypatch, on_ffmpeg=on_ffmpeg)
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    assert calls["n"] == 2
+    meta_dir = Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+    assert not (meta_dir / f"{sha}.jpg").exists()
+    cached = json.loads((meta_dir / f"{sha}.json").read_text(encoding="utf-8"))
+    assert cached["status"] == "partial"
+    assert cached["has_thumb"] is False
+    assert "retry_after" not in cached
+
+
+def test_probe_video_rotation_and_sar_parsing(client, monkeypatch, tmp_path):
+    import fhost
+
+    dummy = tmp_path / "dummy.mp4"
+    dummy.write_bytes(b"mp4")
+
+    cases = [
+        (_make_ffprobe_json(width=1920, height=1080, rotation=90), (1080, 1920)),
+        (_make_ffprobe_json(width=1920, height=1080, rotation=-90), (1080, 1920)),
+        (_make_ffprobe_json(width=1920, height=1080, tag_rotate="270"), (1080, 1920)),
+        (_make_ffprobe_json(width=720, height=576, sar="64:45"), (1024, 576)),
+        (_make_ffprobe_json(width=1920, height=1080, rotation="inf"), (1920, 1080)),
+    ]
+    for stdout, expected_dims in cases:
+        _mock_video_subprocess(monkeypatch, probe_stdout=stdout)
+        status, info = fhost._probe_video(dummy, 2.0, None)
+        assert status == "ok"
+        assert (info["width"], info["height"]) == expected_dims
+
+
+def test_parse_jpeg_dimensions(client, tmp_path):
+    import fhost
+
+    valid = tmp_path / "valid.jpg"
+    valid.write_bytes(_make_minimal_jpeg(640, 360, ff_fill=4))
+    assert fhost._parse_jpeg_dimensions(valid) == (640, 360)
+
+    truncated = tmp_path / "trunc.jpg"
+    truncated.write_bytes(b"\xff\xd8\xff\xc0\x00\x04")
+    assert fhost._parse_jpeg_dimensions(truncated) == (None, None)
+
+    non_jpeg = tmp_path / "not.jpg"
+    non_jpeg.write_bytes(b"\x89PNG\r\n\x1a\n" + b"\x00" * 32)
+    assert fhost._parse_jpeg_dimensions(non_jpeg) == (None, None)
+
+    bad_sof = tmp_path / "badsof.jpg"
+    bad_sof.write_bytes(b"\xff\xd8\xff\xc0\x00\x05\x08\x00\x10")
+    assert fhost._parse_jpeg_dimensions(bad_sof) == (None, None)
+
+
+# --- 5. Moderation, /thumb/, and /raw/ HTTP semantics ---
+
+
+def test_moderated_video_with_poster_returns_451_everywhere(client, monkeypatch):
+    preview_path, link, sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42mod")
+    _mock_video_subprocess(monkeypatch)
+    assert client.get(f"/thumb/{preview_path}/poster.jpg").status_code == 200
+    assert (Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta" / f"{sha}.jpg").is_file()
+
+    with app.app_context():
+        f = File.query.filter_by(link=link).one()
+        f.removed = True
+        db.session.commit()
+
+    for url in (
+        f"/{preview_path}",
+        f"/raw/{preview_path}",
+        f"/thumb/{preview_path}/poster.jpg",
+        f"/download/{preview_path}",
+    ):
+        resp = client.get(url)
+        assert resp.status_code == 451, f"Expected 451 on {url}, got {resp.status_code}"
+        assert resp.mimetype != "image/jpeg"
+
+
+def test_thumb_headers_and_conditional_etag_304(client, monkeypatch):
+    preview_path, _link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42etag")
+    thumb_bytes = _make_minimal_jpeg(1280, 720)
+    _mock_video_subprocess(monkeypatch, thumb_bytes=thumb_bytes)
+
+    r1 = client.get(f"/thumb/{preview_path}/poster.jpg")
+    assert r1.status_code == 200
+    assert r1.mimetype == "image/jpeg"
+    assert r1.headers["Content-Disposition"] == 'inline; filename="poster.jpg"'
+    assert r1.headers["Cache-Control"] == "public, no-cache"
+    assert r1.headers["X-Content-Type-Options"] == "nosniff"
+    assert r1.headers["X-Robots-Tag"] == "noindex"
+    assert r1.get_data() == thumb_bytes
+    etag = r1.headers.get("ETag")
+    assert etag
+
+    r2 = client.get(f"/thumb/{preview_path}/poster.jpg", headers={"If-None-Match": etag})
+    assert r2.status_code == 304
+    assert r2.headers["Cache-Control"] == "public, no-cache"
+    assert r2.headers["X-Content-Type-Options"] == "nosniff"
+    assert r2.headers["X-Robots-Tag"] == "noindex"
+
+
+def test_thumb_legacy_redirects_and_invalid_paths(client, monkeypatch):
+    preview_path, link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42legacy")
+    _mock_video_subprocess(monkeypatch)
+    with app.app_context():
+        f = File.query.filter_by(link=link).one()
+        f.token = "tok_vid00001"
+        db.session.commit()
+
+    r1 = client.get("/thumb/tok_vid00001.mp4")
+    assert r1.status_code == 301
+    assert r1.headers["Location"] == f"https://localhost/thumb/{preview_path}/poster.jpg"
+
+    r2 = client.get("/thumb/tok_vid00001.mp4/poster.jpg")
+    assert r2.status_code == 301
+    assert r2.headers["Location"] == f"https://localhost/thumb/{preview_path}/poster.jpg"
+
+    assert client.get(f"/thumb/{preview_path}/other.jpg").status_code == 404
+    assert client.get("/thumb/tok_vid00001.mp4/other.jpg").status_code == 404
+
+    txt_rv = client.post("/", data={"file": (BytesIO(b"hello text"), "note.txt")})
+    txt_path = get_uploaded_path(txt_rv)
+    assert client.get(f"/thumb/{txt_path}/poster.jpg").status_code == 404
+
+
+def test_raw_video_head_range_and_exclusions(client, monkeypatch):
+    import fhost
+
+    payload = b"\x00\x00\x00\x18ftypmp420123456789abcdef"
+    preview_path, _link, _sha = _upload_video(client, data=payload, filename="stream.mp4")
+
+    def forbid_video_meta(*args, **kwargs):
+        raise AssertionError("video_meta must not be called for /raw/ or /download/")
+
+    monkeypatch.setattr(fhost, "video_meta", forbid_video_meta)
+
+    head = client.head(f"/raw/{preview_path}")
+    assert head.status_code == 200
+    assert head.mimetype == "video/mp4"
+    assert head.headers["Content-Disposition"].startswith("inline;")
+    assert head.headers["Accept-Ranges"] == "bytes"
+    assert head.headers["X-Robots-Tag"] == "noindex"
+    assert head.get_data() == b""
+
+    part = client.get(f"/raw/{preview_path}", headers={"Range": "bytes=0-3"})
+    assert part.status_code == 206
+    assert part.get_data() == b"\x00\x00\x00\x18"
+
+    bad_range = client.get(f"/raw/{preview_path}", headers={"Range": "bytes=99999-100000"})
+    assert bad_range.status_code == 416
+
+    dl = client.get(f"/download/{preview_path}")
+    assert dl.status_code == 200
+    assert dl.headers["Content-Disposition"] == 'attachment; filename="stream.mp4"'
+    assert dl.get_data() == payload
+
+    html_rv = client.post("/", data={"file": (BytesIO(b"<!doctype html><h1>x</h1>"), "page.html")})
+    assert client.get(f"/raw/{get_uploaded_path(html_rv)}").status_code == 404
+
+    svg_rv = client.post("/", data={"file": (BytesIO(b'<svg xmlns="http://www.w3.org/2000/svg"></svg>'), "pic.svg")})
+    assert client.get(f"/raw/{get_uploaded_path(svg_rv)}").status_code == 404
+
+    txt_rv = client.post("/", data={"file": (BytesIO(b"plain text"), "plain.txt")})
+    assert client.get(f"/raw/{get_uploaded_path(txt_rv)}").status_code == 404
+
+
+# --- 6. Cleanup race & grace period ---
+
+
+def test_cleanup_video_meta_orphans_slots_and_temp_grace(client):
+    import cleanup as cleanup_mod
+
+    storage = Path(app.config["FHOST_STORAGE_PATH"])
+    meta_dir = storage / ".video-meta"
+    slots_dir = meta_dir / ".slots"
+    slots_dir.mkdir(parents=True)
+
+    slot0 = slots_dir / "slot-0"
+    slot0.write_bytes(b"")
+    orphan_json = meta_dir / "deadbeef.json"
+    orphan_jpg = meta_dir / "deadbeef.jpg"
+    fresh_tmp = meta_dir / "deadbeef.tmp-1-2.jpg"
+    stale_tmp = meta_dir / "deadbeef.tmp-3-4.jpg"
+
+    orphan_json.write_text("{}", encoding="utf-8")
+    orphan_jpg.write_bytes(b"jpg")
+    fresh_tmp.write_bytes(b"fresh")
+    stale_tmp.write_bytes(b"stale")
+    stale_mtime = time.time() - 1000
+    os.utime(stale_tmp, (stale_mtime, stale_mtime))
+
+    cleanup_mod.cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"])
+
+    assert not orphan_json.exists()
+    assert not orphan_jpg.exists()
+    assert not stale_tmp.exists()
+    assert fresh_tmp.exists()
+    assert slots_dir.is_dir()
+    assert slot0.is_file()
+
+
+def test_cleanup_live_recheck_keeps_newly_uploaded_cache(client, monkeypatch):
+    import cleanup as cleanup_mod
+
+    storage = Path(app.config["FHOST_STORAGE_PATH"])
+    meta_dir = storage / ".video-meta"
+    meta_dir.mkdir(parents=True)
+    new_sha = "a" * 64
+    cache_json = meta_dir / f"{new_sha}.json"
+    cache_jpg = meta_dir / f"{new_sha}.jpg"
+    cache_json.write_text("{}", encoding="utf-8")
+    cache_jpg.write_bytes(b"jpg")
+
+    real_listdir = os.listdir
+    triggered = {"done": False}
+
+    def wrapped_listdir(path):
+        entries = real_listdir(path)
+        if not triggered["done"] and os.path.samefile(path, meta_dir):
+            triggered["done"] = True
+            # Simulate a new upload landing after the initial storage snapshot
+            (storage / new_sha).write_bytes(b"new video payload")
+        return entries
+
+    monkeypatch.setattr(os, "listdir", wrapped_listdir)
+    cleanup_mod.cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"])
+
+    assert triggered["done"] is True
+    assert cache_json.exists()
+    assert cache_jpg.exists()
+
+
+# --- 7. robots.txt & X-Robots-Tag ---
+
+
+def test_robots_txt_policy(client):
+    resp = client.get("/robots.txt")
+    assert resp.status_code == 200
+    assert resp.content_type.startswith("text/plain")
+    body = resp.get_data(as_text=True)
+
+    for bot in (
+        "Discordbot",
+        "WhatsApp",
+        "TelegramBot",
+        "Twitterbot",
+        "facebookexternalhit",
+        "LinkedInBot",
+        "Embedly",
+    ):
+        assert f"User-agent: {bot}\nAllow: /" in body
+
+    assert "Applebot" not in body
+    assert "Slackbot-LinkExpanding" not in body
+    assert "User-agent: *\nDisallow: /" in body
+
+
+def test_x_robots_tag_noindex_on_public_responses(client, monkeypatch):
+    _mock_video_subprocess(monkeypatch)
+
+    vid_path, _link, _sha = _upload_video(client, data=b"\x00\x00\x00\x18ftypmp42robots")
+    txt_path = get_uploaded_path(client.post("/", data={"file": (BytesIO(b"hello"), "a.txt")}))
+    md_path = get_uploaded_path(client.post("/", data={"file": (BytesIO(b"# Hi\n"), "a.md")}))
+    png_bytes = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x02\x00\x00\x00\x90wS\xde\x00\x00\x00\x0cIDATx\x9cc\xf8\xcf\xc0"
+        b"\x00\x00\x03\x01\x01\x00\x18\xdd\x8d\xb0\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+    png_path = get_uploaded_path(client.post("/", data={"file": (BytesIO(png_bytes), "a.png")}))
+    csv_path = get_uploaded_path(client.post("/", data={"file": (BytesIO(b"a,b\n1,2\n"), "a.csv")}))
+
+    for url in (
+        f"/{vid_path}",
+        f"/raw/{vid_path}",
+        f"/thumb/{vid_path}/poster.jpg",
+        f"/download/{vid_path}",
+        f"/{txt_path}",
+        f"/{md_path}",
+        f"/{png_path}",
+        f"/{csv_path}",
+    ):
+        resp = client.get(url)
+        assert resp.status_code == 200, f"Unexpected {resp.status_code} on {url}"
+        assert resp.headers.get("X-Robots-Tag") == "noindex", f"Missing noindex on {url}"
+
+
+# --- 8. Real ffmpeg integration tests ---
+
+_HAS_FFMPEG = bool(shutil.which("ffmpeg") and shutil.which("ffprobe"))
+
+
+def _ffmpeg_make(args, out_path):
+    cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", *args, str(out_path)]
+    proc = subprocess.run(cmd, capture_output=True, text=True)
+    assert proc.returncode == 0, f"ffmpeg failed: {proc.stderr}"
+    return out_path.read_bytes()
+
+
+def _assert_whatsapp_thumb_ok(client, preview_path):
+    import fhost
+
+    thumb = client.get(f"/thumb/{preview_path}/poster.jpg")
+    assert thumb.status_code == 200
+    assert thumb.mimetype == "image/jpeg"
+    data = thumb.get_data()
+    assert 0 < len(data) < 580_000
+
+    tmp_jpg = Path(app.config["FHOST_STORAGE_PATH"]) / ".check-thumb.jpg"
+    tmp_jpg.write_bytes(data)
+    try:
+        tw, th = fhost._parse_jpeg_dimensions(tmp_jpg)
+    finally:
+        tmp_jpg.unlink(missing_ok=True)
+    assert tw is not None and th is not None
+    assert tw >= 300
+    assert (tw / th) <= 4.0 + 1e-6
+    return tw, th, len(data)
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_landscape_1280x720(client, tmp_path):
+    data = _ffmpeg_make(
+        [
+            "-f", "lavfi", "-i", "testsrc=size=1280x720:rate=10:duration=2.5",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-movflags", "+faststart",
+        ],
+        tmp_path / "landscape.mp4",
+    )
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="landscape.mp4")
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["og:video:width"] == "1280"
+    assert parsed.meta["og:video:height"] == "720"
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert tw == 1280 and th == 720
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_rotated_portrait(client, tmp_path):
+    out = tmp_path / "rotated.mp4"
+    proc = subprocess.run(
+        [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-y",
+            "-display_rotation:v:0", "90",
+            "-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+            str(out),
+        ],
+        capture_output=True, text=True,
+    )
+    # Check whether the generated file carries rotation metadata via ffprobe
+    has_rot = False
+    if proc.returncode == 0:
+        probe = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "V:0",
+             "-show_entries", "stream_side_data=rotation:stream_tags=rotate",
+             "-of", "json", str(out)],
+            capture_output=True, text=True,
+        )
+        pjson = json.loads(probe.stdout)
+        stream0 = pjson["streams"][0]
+        has_rot = bool(
+            any("rotation" in sd for sd in stream0.get("side_data_list", []))
+            or "rotate" in (stream0.get("tags") or {})
+        )
+    if not has_rot:
+        # Input-side display_rotation didn't emit metadata; apply output metadata fallback
+        _ffmpeg_make(
+            [
+                "-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=2",
+                "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-metadata:s:v:0", "rotate=90",
+            ],
+            out,
+        )
+        # Re-verify; if still stripped by newer ffmpeg muxer, apply display_rotation via remux
+        probe2 = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "V:0",
+             "-show_entries", "stream_side_data=rotation:stream_tags=rotate",
+             "-of", "json", str(out)],
+            capture_output=True, text=True,
+        )
+        stream0 = json.loads(probe2.stdout)["streams"][0]
+        has_rot = bool(
+            any("rotation" in sd for sd in stream0.get("side_data_list", []))
+            or "rotate" in (stream0.get("tags") or {})
+        )
+        if not has_rot:
+            raw_out = tmp_path / "rotated_raw.mp4"
+            _ffmpeg_make(
+                [
+                    "-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=2",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                ],
+                raw_out,
+            )
+            _ffmpeg_make(["-display_rotation:v:0", "90", "-i", str(raw_out), "-c", "copy"], out)
+
+    data = out.read_bytes()
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="rotated.mp4")
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert int(parsed.meta["og:video:width"]) == 360
+    assert int(parsed.meta["og:video:height"]) == 640
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert tw < th
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_narrow_portrait_240x426(client, tmp_path):
+    data = _ffmpeg_make(
+        [
+            "-f", "lavfi", "-i", "testsrc=size=240x426:rate=10:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ],
+        tmp_path / "narrow.mp4",
+    )
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="narrow.mp4")
+    assert client.get(preview_path).status_code == 200
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert tw >= 300
+    assert th > tw
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_anamorphic_720x576_sar_64_45(client, tmp_path):
+    data = _ffmpeg_make(
+        [
+            "-f", "lavfi", "-i", "testsrc=size=720x576:rate=10:duration=2",
+            "-vf", "setsar=64/45",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ],
+        tmp_path / "anamorphic.mp4",
+    )
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="anamorphic.mp4")
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["og:video:width"] == "1024"
+    assert parsed.meta["og:video:height"] == "576"
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert abs((tw / th) - (16 / 9)) < 0.05
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_ultrawide_2000x200(client, tmp_path):
+    data = _ffmpeg_make(
+        [
+            "-f", "lavfi", "-i", "testsrc=size=2000x200:rate=10:duration=2",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ],
+        tmp_path / "ultrawide.mp4",
+    )
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="ultrawide.mp4")
+    assert client.get(preview_path).status_code == 200
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert tw >= 300
+    assert (tw / th) <= 4.0 + 1e-6
+
+
+@pytest.mark.skipif(not _HAS_FFMPEG, reason="ffmpeg not installed")
+def test_ffmpeg_integration_two_track_uses_v0(client, tmp_path):
+    data = _ffmpeg_make(
+        [
+            "-f", "lavfi", "-i", "testsrc=size=320x240:rate=10:duration=2",
+            "-f", "lavfi", "-i", "testsrc=size=640x360:rate=10:duration=2",
+            "-map", "0:v", "-map", "1:v",
+            "-c:v", "libx264", "-pix_fmt", "yuv420p",
+        ],
+        tmp_path / "twotrack.mp4",
+    )
+    preview_path, _link, _sha = _upload_video(client, data=data, filename="twotrack.mp4")
+    resp = client.get(preview_path)
+    assert resp.status_code == 200
+    parsed = _parse_video_html(resp.get_data(as_text=True))
+    assert parsed.meta["og:video:width"] == "320"
+    assert parsed.meta["og:video:height"] == "240"
+    tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
+    assert abs((tw / th) - (4 / 3)) < 0.05

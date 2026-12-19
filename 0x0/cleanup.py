@@ -25,7 +25,10 @@ import datetime
 from pathlib import Path
 from fhost import app
 
-def cleanup_expired(storage_path, maxs, mind=30, maxd=365):
+TEMP_GRACE_SECONDS = 900  # 15 minutes
+
+
+def cleanup_expired(storage_path, maxs, mind=30, maxd=365, temp_grace_seconds=TEMP_GRACE_SECONDS):
     names = os.listdir(storage_path)
     systime = time.time()
     remaining = set()
@@ -42,13 +45,25 @@ def cleanup_expired(storage_path, maxs, mind=30, maxd=365):
         else:
             remaining.add(name)
 
-    index_dir = os.path.join(storage_path, ".csv-index")
-    if not os.path.isdir(index_dir):
-        return
-    for name in os.listdir(index_dir):
-        sha = name.split(".")[0]
-        if sha not in remaining:
-            os.remove(os.path.join(index_dir, name))
+    for subdir in (".csv-index", ".video-meta"):
+        cache_dir = os.path.join(storage_path, subdir)
+        if not os.path.isdir(cache_dir):
+            continue
+        for name in os.listdir(cache_dir):
+            cache_path = os.path.join(cache_dir, name)
+            if not os.path.isfile(cache_path):
+                continue
+            sha = name.split(".")[0]
+            if sha in remaining:
+                continue
+            is_temp = ".tmp-" in name
+            try:
+                if is_temp and (systime - os.stat(cache_path).st_mtime) < temp_grace_seconds:
+                    continue
+                if not os.path.isfile(os.path.join(storage_path, sha)):
+                    os.remove(cache_path)
+            except FileNotFoundError:
+                continue
 
 
 
