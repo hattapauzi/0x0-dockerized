@@ -3,11 +3,18 @@ services:
     build: ./0x0
     container_name: 0x0st
     restart: unless-stopped
+    mem_limit: 1g
     environment:
       DATABASE_URI: "${DATABASE_URI}"
       FLASK_APP: fhost
       MAX_SIZE: "${MAX_SIZE_MB:-512}"
       FHOST_LINK_SECRET: "${FHOST_LINK_SECRET}"
+      FHOST_SITE_NAME: "${FHOST_SITE_NAME:-}"
+      FHOST_EMBED_COLOR: "${FHOST_EMBED_COLOR:-}"
+      FHOST_VIDEO_EXTRACT_CONCURRENCY: "${FHOST_VIDEO_EXTRACT_CONCURRENCY:-}"
+      FHOST_VIDEO_EXTRACT_BUDGET: "${FHOST_VIDEO_EXTRACT_BUDGET:-}"
+      FHOST_VIDEO_MAX_MEMORY_MB: "${FHOST_VIDEO_MAX_MEMORY_MB:-}"
+      FHOST_VIDEO_RETRY_COOLDOWN: "${FHOST_VIDEO_RETRY_COOLDOWN:-}"
     volumes:
       - ./data/up:/app/up
     ports:
