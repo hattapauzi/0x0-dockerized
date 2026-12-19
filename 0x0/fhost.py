@@ -33,16 +33,25 @@ from magic import Magic
 from mimetypes import guess_extension
 import bleach
 import csv
+import errno
 import fcntl
 import hmac
 import json
 import markdown
+import math
 import os
 import re
 import struct
+import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
+
+try:
+    import resource
+except ImportError:
+    resource = None
 
 app = Flask(__name__, instance_relative_config=True)
 app.config.update(
@@ -94,6 +103,12 @@ app.config.update(
     NSFW_THRESHOLD = 0.608,
     URL_ALPHABET = "DEQhd2uFteibPwq0SWBInTpA_jcZL5GKz3YCR14Ulk87Jors9vNHgfaOmMXy6Vx-",
     FHOST_LINK_SECRET = None,
+    FHOST_SITE_NAME = None,
+    FHOST_EMBED_COLOR = "#1d9bf0",
+    FHOST_VIDEO_EXTRACT_CONCURRENCY = 2,
+    FHOST_VIDEO_EXTRACT_BUDGET = 4.0,
+    FHOST_VIDEO_MAX_MEMORY_MB = 768,
+    FHOST_VIDEO_RETRY_COOLDOWN = 300,
 )
 
 if not app.config["TESTING"]:
@@ -381,6 +396,7 @@ def build_file_response(f, fpath, inline=False):
     if ascii_filename != filename:
         response.headers["Content-Disposition"] += f"; filename*=UTF-8''{quote(filename, safe='')}"
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     if is_download_only(f):
         response.headers["Content-Security-Policy"] = (
             "sandbox; default-src 'none'; base-uri 'none'; form-action 'none'"
@@ -467,6 +483,7 @@ def build_markdown_preview_response(f, fpath):
         download_url=url_for("download", path=f.getname()),
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -477,16 +494,633 @@ def build_preview_response(f, fpath):
         download_url=url_for("download", path=f.getname()),
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
+VIDEO_META_VERSION = 1
+VIDEO_MAX_DIMENSION = 8192
+VIDEO_MAX_PIXELS = 33_554_432
+VIDEO_THUMB_REENCODE_BYTES = 450_000
+VIDEO_THUMB_HARD_MAX_BYTES = 580_000
+EMBED_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
+_JPEG_SOF_MARKERS = frozenset({
+    0xC0, 0xC1, 0xC2, 0xC3,
+    0xC5, 0xC6, 0xC7,
+    0xC9, 0xCA, 0xCB,
+    0xCD, 0xCE, 0xCF,
+})
+_VIDEO_META_STATUSES = frozenset({"ok", "partial", "retry", "failed"})
+_FFMPEG_IO_ERROR_MARKERS = (
+    "no space left on device",
+    "disk quota exceeded",
+    "read-only file system",
+    "permission denied",
+)
+
+
+def _video_meta_dir():
+    return Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+
+
+def _validated_embed_color(color):
+    if isinstance(color, str) and EMBED_COLOR_RE.fullmatch(color):
+        return color
+    return "#1d9bf0"
+
+
+def _config_int(key, default, min_value=0):
+    raw = app.config.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        return max(min_value, int(raw))
+    except (TypeError, ValueError):
+        return default
+
+
+def _config_float_pos(key, default):
+    raw = app.config.get(key)
+    if raw is None or isinstance(raw, bool):
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(val) or val <= 0:
+        return default
+    return val
+
+
+def _format_file_size(size_bytes):
+    size = float(max(0, size_bytes))
+    for unit in ("B", "KB", "MB", "GB"):
+        if size < 1024.0 or unit == "GB":
+            if unit == "B":
+                return f"{int(size)} B"
+            return f"{size:.1f} {unit}"
+        size /= 1024.0
+
+
+def _format_duration(seconds):
+    if (
+        isinstance(seconds, bool)
+        or not isinstance(seconds, (int, float))
+        or not math.isfinite(seconds)
+        or seconds <= 0
+    ):
+        return None
+    total = max(1, int(round(seconds)))
+    hours, rem = divmod(total, 3600)
+    minutes, secs = divmod(rem, 60)
+    if hours > 0:
+        return f"{hours}:{minutes:02d}:{secs:02d}"
+    return f"{minutes}:{secs:02d}"
+
+
+def format_video_description(size_bytes, meta):
+    parts = [_format_file_size(size_bytes)]
+    if meta:
+        duration = _format_duration(meta.get("duration"))
+        if duration:
+            parts.append(duration)
+        width = meta.get("width")
+        height = meta.get("height")
+        if (
+            isinstance(width, int) and not isinstance(width, bool) and width > 0
+            and isinstance(height, int) and not isinstance(height, bool) and height > 0
+        ):
+            parts.append(f"{width}\u00d7{height}")
+    return " \u00b7 ".join(parts)
+
+
+def _parse_jpeg_dimensions(path):
+    try:
+        with open(path, "rb") as fh:
+            if fh.read(2) != b"\xff\xd8":
+                return None, None
+            while True:
+                b = fh.read(1)
+                if not b:
+                    return None, None
+                if b != b"\xff":
+                    continue
+                marker_b = fh.read(1)
+                while marker_b == b"\xff":
+                    marker_b = fh.read(1)
+                if not marker_b:
+                    return None, None
+                marker = marker_b[0]
+                if marker == 0x00 or marker == 0x01 or 0xD0 <= marker <= 0xD7:
+                    continue
+                if marker in (0xD8, 0xD9, 0xDA):
+                    return None, None
+                seg_len_raw = fh.read(2)
+                if len(seg_len_raw) < 2:
+                    return None, None
+                seg_len = struct.unpack(">H", seg_len_raw)[0]
+                if seg_len < 2:
+                    return None, None
+                if marker in _JPEG_SOF_MARKERS:
+                    if seg_len < 7:
+                        return None, None
+                    sof = fh.read(5)
+                    if len(sof) < 5:
+                        return None, None
+                    height, width = struct.unpack(">HH", sof[1:5])
+                    if width > 0 and height > 0:
+                        return width, height
+                    return None, None
+                fh.seek(seg_len - 2, os.SEEK_CUR)
+    except (OSError, struct.error):
+        return None, None
+
+
+def _make_rlimit_preexec(max_memory_mb):
+    if resource is None or not max_memory_mb or max_memory_mb <= 0:
+        return None
+    requested = int(max_memory_mb) * 1024 * 1024
+
+    def _set_limits():
+        try:
+            _, hard = resource.getrlimit(resource.RLIMIT_AS)
+            limit = requested if hard == resource.RLIM_INFINITY else min(requested, hard)
+            resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+        except (ValueError, OSError):
+            pass
+
+    return _set_limits
+
+
+def _acquire_video_slot(meta_dir, max_slots):
+    slots_dir = meta_dir / ".slots"
+    slots_dir.mkdir(parents=True, exist_ok=True)
+    count = max(1, int(max_slots))
+    for idx in range(count):
+        slot_path = slots_dir / f"slot-{idx}"
+        fh = open(slot_path, "a+")
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return fh
+        except OSError as exc:
+            fh.close()
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                continue
+            raise
+    return None
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _read_video_meta_cache(meta_dir, sha):
+    meta_path = meta_dir / f"{sha}.json"
+    try:
+        raw = meta_path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        app.logger.warning("Failed reading video meta cache for %s: %s", sha, exc)
+        return None
+
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        _unlink_quiet(meta_path)
+        return None
+
+    if (
+        not isinstance(data, dict)
+        or data.get("v") != VIDEO_META_VERSION
+        or data.get("status") not in _VIDEO_META_STATUSES
+        or not isinstance(data.get("has_thumb"), bool)
+    ):
+        _unlink_quiet(meta_path)
+        return None
+
+    status = data["status"]
+    if status in ("retry", "partial") and "retry_after" in data:
+        retry_after = data["retry_after"]
+        if retry_after is not None:
+            if (
+                isinstance(retry_after, bool)
+                or not isinstance(retry_after, (int, float))
+                or not math.isfinite(retry_after)
+            ):
+                _unlink_quiet(meta_path)
+                return None
+            if time.time() >= retry_after:
+                return None
+
+    if data["has_thumb"] and not (meta_dir / f"{sha}.jpg").is_file():
+        return None
+
+    return data
+
+
+def _write_video_meta_json(meta_dir, sha, payload):
+    tmp = meta_dir / f"{sha}.tmp-{os.getpid()}-{threading.get_ident()}.json"
+    target = meta_dir / f"{sha}.json"
+    try:
+        tmp.write_text(json.dumps(payload), encoding="utf-8")
+        os.replace(str(tmp), str(target))
+    except FileNotFoundError:
+        _unlink_quiet(tmp)
+    except OSError as exc:
+        _unlink_quiet(tmp)
+        app.logger.warning("Failed writing video meta cache for %s: %s", sha, exc)
+
+
+def _probe_video(fpath, timeout, preexec_fn):
+    cmd = [
+        "ffprobe", "-v", "error",
+        "-protocol_whitelist", "file",
+        "-probesize", "5M", "-analyzeduration", "5M",
+        "-select_streams", "V:0",
+        "-show_entries", "stream=width,height,sample_aspect_ratio,display_aspect_ratio,duration:stream_side_data=rotation:stream_tags=rotate:format=duration",
+        "-of", "json", str(fpath),
+    ]
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            preexec_fn=preexec_fn,
+        )
+    except FileNotFoundError:
+        return "unavailable", None
+    except subprocess.TimeoutExpired:
+        return "timeout", None
+    except (OSError, MemoryError):
+        return "unavailable", None
+    except subprocess.SubprocessError:
+        return "failed", None
+
+    if proc.returncode != 0:
+        return "failed", None
+
+    try:
+        data = json.loads(proc.stdout)
+    except (ValueError, TypeError):
+        return "failed", None
+
+    streams = data.get("streams") if isinstance(data, dict) else None
+    if not isinstance(streams, list) or not streams or not isinstance(streams[0], dict):
+        return "failed", None
+
+    stream = streams[0]
+    try:
+        raw_w = int(stream["width"])
+        raw_h = int(stream["height"])
+    except (KeyError, ValueError, TypeError):
+        return "failed", None
+    if raw_w <= 0 or raw_h <= 0:
+        return "failed", None
+
+    disp_w = raw_w
+    disp_h = raw_h
+    sar = stream.get("sample_aspect_ratio")
+    if isinstance(sar, str) and ":" in sar:
+        parts = sar.split(":", 1)
+        try:
+            sar_n = int(parts[0])
+            sar_d = int(parts[1])
+            if sar_n > 0 and sar_d > 0 and sar_n != sar_d:
+                disp_w = max(2, round(raw_w * sar_n / sar_d / 2) * 2)
+        except (ValueError, TypeError):
+            pass
+
+    rotation = None
+    for sd in stream.get("side_data_list") or ():
+        if isinstance(sd, dict) and sd.get("rotation") is not None:
+            rotation = sd["rotation"]
+            break
+    if rotation is None and isinstance(stream.get("tags"), dict):
+        rotation = stream["tags"].get("rotate")
+    if rotation is not None:
+        try:
+            if abs(int(round(float(rotation)))) % 180 == 90:
+                disp_w, disp_h = disp_h, disp_w
+        except (ValueError, TypeError, OverflowError):
+            pass
+
+    duration = None
+    fmt = data.get("format") if isinstance(data.get("format"), dict) else {}
+    for candidate in (stream.get("duration"), fmt.get("duration")):
+        if candidate is None:
+            continue
+        try:
+            d = float(candidate)
+            if math.isfinite(d) and d > 0:
+                duration = d
+                break
+        except (ValueError, TypeError):
+            continue
+
+    return "ok", {
+        "width": disp_w,
+        "height": disp_h,
+        "raw_width": raw_w,
+        "raw_height": raw_h,
+        "duration": duration,
+    }
+
+
+def _build_thumb_vf(max_dim):
+    return (
+        f"scale='trunc(iw*if(gt(sar,0),sar,1)/2)*2':ih,setsar=1,"
+        f"scale='if(lt(iw,300),if(lte(ih*300/iw,{max_dim}),300,iw),iw)':-2,"
+        f"scale='min({max_dim},iw)':'min({max_dim},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2,"
+        f"pad='max(iw,300)':'max(ih,ceil(max(iw,300)/4/2)*2)':(ow-iw)/2:(oh-ih)/2:black"
+    )
+
+
+def _extract_thumbnail(fpath, tmp_jpg, duration, deadline, preexec_fn):
+    seek = min(1.0, duration * 0.1) if (duration is not None and duration >= 2.0) else 0.0
+
+    def _run_ffmpeg(cur_seek, max_dim, q, timeout, out_path):
+        cmd = [
+            "ffmpeg", "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-protocol_whitelist", "file",
+            "-probesize", "5M", "-analyzeduration", "5M",
+            "-max_pixels", str(VIDEO_MAX_PIXELS),
+            "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1",
+            "-ss", str(cur_seek), "-i", str(fpath),
+            "-map", "0:V:0", "-frames:v", "1", "-an", "-sn", "-dn",
+            "-threads", "1",
+            "-vf", _build_thumb_vf(max_dim),
+            "-vcodec", "mjpeg", "-q:v", str(q),
+            str(out_path),
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                preexec_fn=preexec_fn,
+            )
+        except (FileNotFoundError, OSError, MemoryError):
+            return "unavailable"
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+            return "retry"
+        if proc.returncode != 0:
+            err = (proc.stderr or "").lower()
+            if any(marker in err for marker in _FFMPEG_IO_ERROR_MARKERS):
+                return "unavailable"
+            return "retry"
+        return "ok"
+
+    def _file_size(path):
+        try:
+            return path.stat().st_size if path.is_file() else 0
+        except OSError:
+            return -1
+
+    remaining = deadline - time.monotonic()
+    if remaining < 0.5:
+        return "retry", None
+    status = _run_ffmpeg(seek, 1280, 4, min(2.5, remaining), tmp_jpg)
+    if status == "unavailable":
+        return "unavailable", None
+
+    used_seek = seek
+    size = _file_size(tmp_jpg)
+    if size < 0:
+        return "unavailable", None
+
+    if size == 0 and seek > 0:
+        remaining = deadline - time.monotonic()
+        if remaining >= 0.5:
+            used_seek = 0.0
+            status = _run_ffmpeg(0.0, 1280, 4, min(1.5, remaining), tmp_jpg)
+            if status == "unavailable":
+                return "unavailable", None
+            size = _file_size(tmp_jpg)
+            if size < 0:
+                return "unavailable", None
+
+    if size == 0:
+        return "retry", None
+
+    if size > VIDEO_THUMB_REENCODE_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining >= 0.5:
+            re_jpg = tmp_jpg.with_name(f"{tmp_jpg.name}.re.jpg")
+            try:
+                re_status = _run_ffmpeg(used_seek, 960, 8, min(1.5, remaining), re_jpg)
+                if re_status == "unavailable":
+                    app.logger.warning(
+                        "Video thumbnail re-encode unavailable for %s; keeping initial frame",
+                        fpath.name,
+                    )
+                elif re_status == "ok":
+                    re_size = _file_size(re_jpg)
+                    if re_size > 0:
+                        try:
+                            os.replace(str(re_jpg), str(tmp_jpg))
+                            size = re_size
+                        except OSError as exc:
+                            app.logger.warning(
+                                "Failed replacing re-encoded thumbnail for %s: %s; keeping initial frame",
+                                fpath.name,
+                                exc,
+                            )
+            finally:
+                _unlink_quiet(re_jpg)
+
+    if size >= VIDEO_THUMB_HARD_MAX_BYTES:
+        _unlink_quiet(tmp_jpg)
+        return "size_exceeded", None
+
+    thumb_w, thumb_h = _parse_jpeg_dimensions(tmp_jpg)
+    if not (thumb_w and thumb_h):
+        return "retry", None
+
+    return "ok", (thumb_w, thumb_h)
+
+
+def video_meta(fpath):
+    meta_dir = _video_meta_dir()
+    sha = fpath.name
+    cached = _read_video_meta_cache(meta_dir, sha)
+    if cached is not None:
+        return cached
+
+    video_fd = open(fpath, "rb")
+    slot_fd = None
+    tmp_jpg = None
+    try:
+        try:
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            slot_fd = _acquire_video_slot(
+                meta_dir,
+                _config_int("FHOST_VIDEO_EXTRACT_CONCURRENCY", 2, min_value=1),
+            )
+        except OSError as exc:
+            app.logger.warning("Video metadata cache unavailable for %s: %s", sha, exc)
+            return {"v": VIDEO_META_VERSION, "status": "unavailable", "has_thumb": False}
+        if slot_fd is None:
+            return {"v": VIDEO_META_VERSION, "status": "busy", "has_thumb": False}
+
+        try:
+            fcntl.flock(video_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return {"v": VIDEO_META_VERSION, "status": "busy", "has_thumb": False}
+            app.logger.warning("Video lock failed for %s: %s", sha, exc)
+            return {"v": VIDEO_META_VERSION, "status": "unavailable", "has_thumb": False}
+
+        cached = _read_video_meta_cache(meta_dir, sha)
+        if cached is not None:
+            return cached
+
+        budget = _config_float_pos("FHOST_VIDEO_EXTRACT_BUDGET", 4.0)
+        deadline = time.monotonic() + budget
+        cooldown = _config_int("FHOST_VIDEO_RETRY_COOLDOWN", 300, min_value=0)
+        preexec_fn = _make_rlimit_preexec(_config_int("FHOST_VIDEO_MAX_MEMORY_MB", 768, min_value=0))
+
+        probe_timeout = min(2.0, deadline - time.monotonic())
+        if probe_timeout <= 0:
+            payload = {
+                "v": VIDEO_META_VERSION,
+                "status": "retry",
+                "has_thumb": False,
+                "retry_after": time.time() + cooldown,
+            }
+            _write_video_meta_json(meta_dir, sha, payload)
+            return payload
+
+        probe_status, probe_info = _probe_video(fpath, probe_timeout, preexec_fn)
+        if probe_status == "unavailable":
+            return {"v": VIDEO_META_VERSION, "status": "unavailable", "has_thumb": False}
+        if probe_status == "timeout":
+            payload = {
+                "v": VIDEO_META_VERSION,
+                "status": "retry",
+                "has_thumb": False,
+                "retry_after": time.time() + cooldown,
+            }
+            _write_video_meta_json(meta_dir, sha, payload)
+            return payload
+        if probe_status != "ok" or probe_info is None:
+            payload = {
+                "v": VIDEO_META_VERSION,
+                "status": "failed",
+                "has_thumb": False,
+            }
+            _write_video_meta_json(meta_dir, sha, payload)
+            return payload
+
+        width = probe_info["width"]
+        height = probe_info["height"]
+        raw_w = probe_info["raw_width"]
+        raw_h = probe_info["raw_height"]
+        duration = probe_info["duration"]
+
+        base_partial = {
+            "v": VIDEO_META_VERSION,
+            "status": "partial",
+            "width": width,
+            "height": height,
+            "duration": duration,
+            "has_thumb": False,
+        }
+
+        if (
+            raw_w > VIDEO_MAX_DIMENSION
+            or raw_h > VIDEO_MAX_DIMENSION
+            or raw_w * raw_h > VIDEO_MAX_PIXELS
+        ):
+            _write_video_meta_json(meta_dir, sha, base_partial)
+            return base_partial
+
+        tmp_jpg = meta_dir / f"{sha}.tmp-{os.getpid()}-{threading.get_ident()}.jpg"
+        thumb_status, thumb_dims = _extract_thumbnail(
+            fpath, tmp_jpg, duration, deadline, preexec_fn,
+        )
+        if thumb_status == "ok" and thumb_dims is not None:
+            thumb_w, thumb_h = thumb_dims
+            target_jpg = meta_dir / f"{sha}.jpg"
+            try:
+                os.replace(str(tmp_jpg), str(target_jpg))
+                tmp_jpg = None
+            except OSError as exc:
+                app.logger.warning("Failed storing video thumbnail for %s: %s", sha, exc)
+                return base_partial
+            payload = {
+                "v": VIDEO_META_VERSION,
+                "status": "ok",
+                "width": width,
+                "height": height,
+                "duration": duration,
+                "thumb_width": thumb_w,
+                "thumb_height": thumb_h,
+                "has_thumb": True,
+            }
+            _write_video_meta_json(meta_dir, sha, payload)
+            return payload
+        if thumb_status == "size_exceeded":
+            _write_video_meta_json(meta_dir, sha, base_partial)
+            return base_partial
+        if thumb_status == "unavailable":
+            return base_partial
+
+        retry_partial = dict(base_partial, retry_after=time.time() + cooldown)
+        _write_video_meta_json(meta_dir, sha, retry_partial)
+        return retry_partial
+    finally:
+        if tmp_jpg is not None:
+            _unlink_quiet(tmp_jpg)
+        if slot_fd is not None:
+            slot_fd.close()
+        video_fd.close()
+
+
 def build_video_preview_response(f, fpath):
+    try:
+        meta = video_meta(fpath)
+        file_size = fpath.stat().st_size
+    except FileNotFoundError:
+        abort(404)
+
+    scheme = app.config.get("PREFERRED_URL_SCHEME") or request.scheme or "https"
+    has_thumb = bool(meta.get("has_thumb")) and (_video_meta_dir() / f"{f.sha256}.jpg").is_file()
+    thumb_path = f"{f.getname()}/poster.jpg"
+
     response = make_response(render_template(
         "video_preview.html",
+        title=f.getdownloadname(),
+        description=format_video_description(file_size, meta),
+        site_name=app.config.get("FHOST_SITE_NAME") or request.host,
+        embed_color=_validated_embed_color(app.config.get("FHOST_EMBED_COLOR")),
+        og_url=url_for("get", path=f.getname(), _external=True, _scheme=scheme),
+        og_video_url=url_for("raw", path=f.getname(), _external=True, _scheme=scheme),
+        og_image_url=(
+            url_for("thumb", path=thumb_path, _external=True, _scheme=scheme)
+            if has_thumb else None
+        ),
+        video_type=_bare_mime(f.mime),
+        video_width=meta.get("width"),
+        video_height=meta.get("height"),
+        thumb_width=meta.get("thumb_width") if has_thumb else None,
+        thumb_height=meta.get("thumb_height") if has_thumb else None,
         download_url=url_for("download", path=f.getname()),
+        media_url=url_for("raw", path=f.getname()),
+        poster_url=url_for("thumb", path=thumb_path) if has_thumb else None,
         mime=f.mime,
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -498,6 +1132,7 @@ def build_image_preview_response(f, fpath):
         filename=f.getdownloadname(),
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -719,6 +1354,7 @@ def build_csv_preview_response(f, fpath):
         data_url=url_for("csv_data", path=f.getname()),
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
     return response
 
 
@@ -783,9 +1419,60 @@ def raw(path):
     f, fpath, is_legacy, extra = lookup_file(path)
     if is_legacy:
         return _make_legacy_redirect("raw", f, extra)
-    if is_download_only(f) or not should_preview_image(f):
+    if is_download_only(f) or not (should_preview_image(f) or should_preview_video(f)):
         abort(404)
     return build_file_response(f, fpath, inline=True)
+
+
+@app.route("/thumb/<path:path>")
+def thumb(path):
+    f, fpath, is_legacy, extra = lookup_file(path)
+    if extra not in (None, "poster.jpg"):
+        abort(404)
+    if is_legacy:
+        return _make_legacy_redirect("thumb", f, extra or "poster.jpg")
+    if is_download_only(f) or not should_preview_video(f):
+        abort(404)
+    try:
+        meta = video_meta(fpath)
+    except FileNotFoundError:
+        abort(404)
+    if meta.get("status") == "busy":
+        return Response(
+            "",
+            status=503,
+            headers={
+                "Retry-After": "5",
+                "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
+                "X-Robots-Tag": "noindex",
+            },
+        )
+    meta_dir = _video_meta_dir()
+    thumb_path = meta_dir / f"{f.sha256}.jpg"
+    if not meta.get("has_thumb") or not thumb_path.is_file():
+        abort(404)
+    try:
+        if app.config["FHOST_USE_X_ACCEL_REDIRECT"]:
+            response = make_response()
+            response.headers["Content-Length"] = thumb_path.stat().st_size
+            response.headers["X-Accel-Redirect"] = "/" + str(thumb_path).lstrip("/")
+        else:
+            response = send_from_directory(
+                str(meta_dir.resolve()),
+                f"{f.sha256}.jpg",
+                mimetype="image/jpeg",
+                conditional=True,
+            )
+    except FileNotFoundError:
+        abort(404)
+    if response.status_code != 304:
+        response.headers["Content-Type"] = "image/jpeg"
+        response.headers["Content-Disposition"] = 'inline; filename="poster.jpg"'
+    response.headers["Cache-Control"] = "public, no-cache"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Robots-Tag"] = "noindex"
+    return response
 
 
 @app.route("/csv/<path:path>")
@@ -880,9 +1567,33 @@ def fhost():
 
 @app.route("/robots.txt")
 def robots():
-    return """User-agent: *
+    return Response(
+        """User-agent: Discordbot
+Allow: /
+
+User-agent: WhatsApp
+Allow: /
+
+User-agent: TelegramBot
+Allow: /
+
+User-agent: Twitterbot
+Allow: /
+
+User-agent: facebookexternalhit
+Allow: /
+
+User-agent: LinkedInBot
+Allow: /
+
+User-agent: Embedly
+Allow: /
+
+User-agent: *
 Disallow: /
-"""
+""",
+        mimetype="text/plain; charset=utf-8",
+    )
 
 @app.errorhandler(400)
 @app.errorhandler(404)

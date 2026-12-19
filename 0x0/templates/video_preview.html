@@ -3,7 +3,39 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Video preview</title>
+  <title>{{ title }}</title>
+
+  <meta property="og:type" content="video.other">
+  <meta property="og:site_name" content="{{ site_name }}">
+  <meta property="og:url" content="{{ og_url }}">
+  <meta property="og:title" content="{{ title }}">
+  <meta property="og:description" content="{{ description }}">
+  <meta name="theme-color" content="{{ embed_color }}">
+
+  <meta property="og:video" content="{{ og_video_url }}">
+  <meta property="og:video:url" content="{{ og_video_url }}">
+  <meta property="og:video:secure_url" content="{{ og_video_url }}">
+  <meta property="og:video:type" content="{{ video_type }}">
+  {% if video_width and video_height %}
+  <meta property="og:video:width" content="{{ video_width }}">
+  <meta property="og:video:height" content="{{ video_height }}">
+  {% endif %}
+
+  {% if og_image_url %}
+  <meta property="og:image" content="{{ og_image_url }}">
+  <meta property="og:image:type" content="image/jpeg">
+  {% if thumb_width and thumb_height %}
+  <meta property="og:image:width" content="{{ thumb_width }}">
+  <meta property="og:image:height" content="{{ thumb_height }}">
+  {% endif %}
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:image" content="{{ og_image_url }}">
+  {% else %}
+  <meta name="twitter:card" content="summary">
+  {% endif %}
+  <meta name="twitter:title" content="{{ title }}">
+  <meta name="twitter:description" content="{{ description }}">
+
   <style>
     body {
       box-sizing: border-box;
@@ -14,18 +46,39 @@
       padding: 2rem;
     }
 
+    h1 {
+      font-size: 1.25rem;
+      margin: 0 0 0.25rem;
+      overflow-wrap: anywhere;
+    }
+
+    .meta {
+      color: #6b7280;
+      font-size: 0.875rem;
+      margin: 0 0 1rem;
+    }
+
     video {
       background: #000;
-      height: auto;
-      max-width: 100%;
+      max-height: 80vh;
+      object-fit: contain;
       width: 100%;
+    }
+
+    .fallback {
+      color: #4b5563;
+      font-size: 0.875rem;
+      margin-top: 0.75rem;
     }
   </style>
 </head>
 <body>
   <p><a href="{{ download_url }}">Download</a></p>
-  <video controls preload="metadata">
-    <source src="{{ download_url }}" type="{{ mime }}">
+  <h1>{{ title }}</h1>
+  <p class="meta">{{ description }}</p>
+  <video controls playsinline preload="metadata"{% if poster_url %} poster="{{ poster_url }}"{% endif %}>
+    <source src="{{ media_url }}" type="{{ mime }}">
   </video>
+  <p class="fallback">Can't play this video? <a href="{{ download_url }}">Download the original file</a>.</p>
 </body>
 </html>
