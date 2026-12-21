@@ -1,30 +1,16 @@
-<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>CSV preview</title>
+{% extends "preview_base.html" %}
+{% block details %}
+  {%- if not stopped %} · {{ rows }} row{{ 's' if rows != 1 }} · {{ cols }} column{{ 's' if cols != 1 }}{% endif -%}
+{% endblock %}
+{% block preview_head %}
   <style>
-    html, body {
-      height: 100%;
-      margin: 0;
-    }
-    body {
-      box-sizing: border-box;
-      color: #1f2937;
-      display: flex;
-      flex-direction: column;
-      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
-      height: 100dvh;
-    }
-    .toolbar {
-      flex: 0 0 auto;
-      padding: 0.75rem 1rem;
-    }
-    .toolbar p { margin: 0 0 0.5rem; }
+    .toolbar { padding: 0 var(--gutter) 0.75rem; }
+    .toolbar p { margin: 0; }
+    .toolbar label { display: inline-block; margin-right: 0.5rem; }
     .toolbar input {
       box-sizing: border-box;
-      width: 5.5rem;
+      font: inherit;
+      width: 5rem;
     }
     .scrollbox {
       flex: 1;
@@ -33,14 +19,14 @@
       position: relative;
     }
     table {
-      background: #fff;
+      background: var(--bg);
       border-collapse: separate;
       border-spacing: 0;
       box-sizing: border-box;
       table-layout: fixed;
     }
     th, td {
-      border: 1px solid #d1d5db;
+      border: 1px solid var(--border);
       box-sizing: border-box;
       height: 28px;
       overflow: hidden;
@@ -49,19 +35,11 @@
       white-space: nowrap;
     }
     th {
-      background: #f3f4f6;
+      background: var(--bg);
+      color: var(--muted);
       font-weight: 600;
-    }
-    thead th {
       position: relative;
       z-index: 2;
-      background: #f3f4f6;
-    }
-    th.num {
-      position: relative;
-      z-index: 2;
-      background: #f3f4f6;
-      width: 80px;
     }
     thead th.num {
       z-index: 3;
@@ -69,6 +47,9 @@
     .num { width: 80px; }
     .cell { cursor: pointer; }
     dialog {
+      background: var(--bg);
+      color: var(--fg);
+      border: 1px solid var(--border);
       max-height: 80dvh;
       overflow: auto;
       white-space: pre-wrap;
@@ -80,11 +61,10 @@
       overflow: auto;
     }
   </style>
-</head>
-<body>
+{% endblock %}
+{% block preview %}
   <div class="toolbar">
     <p>
-      <a href="{{ download_url }}">Download</a>
       {% if rows > 0 %}
       <label>Row <input id="goto" type="number" min="1" max="{{ rows }}"></label>
       {% if cols > 0 %}
@@ -444,5 +424,4 @@
       layout();
     }
   </script>
-</body>
-</html>
+{% endblock %}

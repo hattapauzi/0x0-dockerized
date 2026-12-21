@@ -342,6 +342,16 @@ def test_rejects_generic_url_shortening(client):
     assert rv.status_code == 400
 
 
+def assert_preview_header(html, filename, size):
+    assert html.count('>Download</a>') == 1
+    assert '<header>' in html
+    header = html.split('<header>')[1].split('</header>')[0]
+    assert 'prefers-color-scheme: dark' in html
+    assert f'<h1>{filename}</h1>' in header
+    assert size in header
+    assert '>Download</a>' in header
+
+
 def test_randomized_links_render_text_preview_with_download_link(client):
     rv = client.post(
         "/",
@@ -357,7 +367,7 @@ def test_randomized_links_render_text_preview_with_download_link(client):
     assert preview.status_code == 200
     assert preview.mimetype == "text/html"
     assert '<a href="/download/' in preview_html
-    assert ">Download</a>" in preview_html
+    assert_preview_header(preview_html, 'preview.txt', '18 B')
     assert "line one" in preview_html
     assert "line two" in preview_html
     assert client.get(f"/raw/{preview_path}").status_code == 404
@@ -391,6 +401,30 @@ PNG_1X1 = (
 )
 
 
+def test_mobile_preview_fits_portrait_below_long_filename(client):
+    from playwright.sync_api import sync_playwright
+
+    name = 'a' * 160 + '.png'
+    rv = client.post('/', data={'file': (BytesIO(PNG_1X1), name)})
+    path = get_uploaded_path(rv)
+    html = client.get(path).get_data(as_text=True)
+    with sync_playwright() as playwright:
+        with playwright.chromium.launch(
+            channel='chromium', executable_path=os.environ.get('CHROMIUM_EXECUTABLE_PATH'),
+        ) as browser:
+            page = browser.new_page(viewport={'width': 375, 'height': 750})
+            portrait = page.evaluate('''() => {
+                const canvas = document.createElement('canvas');
+                canvas.width = 720;
+                canvas.height = 1280;
+                return canvas.toDataURL();
+            }''')
+            page.set_content(html.replace(f'/raw/{path}', portrait))
+            assert '720×1280' in page.locator('header').inner_text()
+            assert page.locator('header a').evaluate('a => a.getBoundingClientRect().right <= innerWidth')
+            assert page.locator('img').evaluate('img => img.getBoundingClientRect().bottom <= innerHeight')
+
+
 def test_png_upload_renders_image_preview_with_download_link(client):
     rv = client.post(
         "/",
@@ -407,7 +441,7 @@ def test_png_upload_renders_image_preview_with_download_link(client):
     preview_html = preview.get_data(as_text=True)
     assert preview.headers["X-Content-Type-Options"] == "nosniff"
     assert '<a href="/download/' in preview_html
-    assert ">Download</a>" in preview_html
+    assert_preview_header(preview_html, 'image.png', '68 B')
     assert "<img" in preview_html
     assert f'src="/raw/{file_path}"' in preview_html
 
@@ -848,7 +882,7 @@ def test_markdown_preview_download_link_preserves_filename(client):
     download = client.get(get_download_path(html))
 
     assert '<a href="/download/' in html
-    assert ">Download</a>" in html
+    assert_preview_header(html, 'original name.md', '14 B')
     assert download.status_code == 200
     assert download.headers["Content-Disposition"] == 'attachment; filename="original name.md"'
 
@@ -981,7 +1015,7 @@ def test_video_upload_renders_player_preview_with_download_link(client):
     assert preview.mimetype == "text/html"
     assert preview.headers["X-Content-Type-Options"] == "nosniff"
     assert '<a href="/download/' in preview_html
-    assert ">Download</a>" in preview_html
+    assert_preview_header(preview_html, 'clip.mp4', '12 B')
     assert "<video controls" in preview_html
     assert '<source src="/raw/' in preview_html
     assert 'type="video/mp4"' in preview_html
@@ -1025,7 +1059,8 @@ def test_csv_upload_renders_table_preview_with_download_link(client):
     assert preview.mimetype == "text/html"
     assert preview.headers["X-Content-Type-Options"] == "nosniff"
     assert '<a href="/download/' in html
-    assert ">Download</a>" in html
+    assert_preview_header(html, 'sheet.csv', '8 B')
+    assert '2 rows' in html and '2 columns' in html
     assert "<pre>a,b" not in html
 
     download = client.get(get_download_path(html))
@@ -2033,11 +2068,10 @@ def test_video_preview_mobile_usability_markup(client, monkeypatch):
     html = resp.get_data(as_text=True)
 
     assert "playsinline" in html
-    assert "max-height: 80vh" in html
     assert "object-fit: contain" in html
-    assert "<h1>portrait.mp4</h1>" in html
-    assert '<p class="meta">' in html
-    assert f"Can't play this video? <a href=\"/download/{preview_path}\">" in html
+    assert html.count(f'href="/download/{preview_path}"') == 1
+    assert "Can't play this video?" not in html
+    assert_preview_header(html, 'portrait.mp4', '12 B')
 
 
 # --- 3. Concurrency (real threads + real fcntl.flock) ---

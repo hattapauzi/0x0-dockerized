@@ -1,2 +1,4 @@
-<p><a href="{{ download_url }}">Download</a></p>
-<pre>{{ content }}</pre>
+{% extends "preview_base.html" %}
+{% block preview %}
+  <main style="padding: 0 var(--gutter) var(--gutter)"><pre>{{ content }}</pre></main>
+{% endblock %}

@@ -476,22 +476,17 @@ def render_markdown(content):
     return Markup(render_markdown_with_mermaid(sanitized_html, mermaid_diagrams))
 
 
-def build_markdown_preview_response(f, fpath):
+def build_preview_response(f, fpath, template, *, video=None, **context):
+    try:
+        size = fpath.stat().st_size
+    except FileNotFoundError:
+        abort(404)
     response = make_response(render_template(
-        "markdown_preview.html",
-        content=render_markdown(fpath.read_text(encoding="utf-8", errors="replace")),
+        template,
+        title=f.getdownloadname(),
+        description=format_preview_description(size, video),
         download_url=url_for("download", path=f.getname()),
-    ))
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Robots-Tag"] = "noindex"
-    return response
-
-
-def build_preview_response(f, fpath):
-    response = make_response(render_template(
-        "preview.html",
-        content=fpath.read_text(encoding="utf-8", errors="replace"),
-        download_url=url_for("download", path=f.getname()),
+        **context,
     ))
     response.headers["X-Content-Type-Options"] = "nosniff"
     response.headers["X-Robots-Tag"] = "noindex"
@@ -578,7 +573,7 @@ def _format_duration(seconds):
     return f"{minutes}:{secs:02d}"
 
 
-def format_video_description(size_bytes, meta):
+def format_preview_description(size_bytes, meta=None):
     parts = [_format_file_size(size_bytes)]
     if meta:
         duration = _format_duration(meta.get("duration"))
@@ -1089,7 +1084,6 @@ def video_meta(fpath):
 def build_video_preview_response(f, fpath):
     try:
         meta = video_meta(fpath)
-        file_size = fpath.stat().st_size
     except FileNotFoundError:
         abort(404)
 
@@ -1097,10 +1091,8 @@ def build_video_preview_response(f, fpath):
     has_thumb = bool(meta.get("has_thumb")) and (_video_meta_dir() / f"{f.sha256}.jpg").is_file()
     thumb_path = f"{f.getname()}/poster.jpg"
 
-    response = make_response(render_template(
-        "video_preview.html",
-        title=f.getdownloadname(),
-        description=format_video_description(file_size, meta),
+    return build_preview_response(
+        f, fpath, "video_preview.html", video=meta,
         site_name=app.config.get("FHOST_SITE_NAME") or request.host,
         embed_color=_validated_embed_color(app.config.get("FHOST_EMBED_COLOR")),
         og_url=url_for("get", path=f.getname(), _external=True, _scheme=scheme),
@@ -1114,26 +1106,10 @@ def build_video_preview_response(f, fpath):
         video_height=meta.get("height"),
         thumb_width=meta.get("thumb_width") if has_thumb else None,
         thumb_height=meta.get("thumb_height") if has_thumb else None,
-        download_url=url_for("download", path=f.getname()),
         media_url=url_for("raw", path=f.getname()),
         poster_url=url_for("thumb", path=thumb_path) if has_thumb else None,
         mime=f.mime,
-    ))
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Robots-Tag"] = "noindex"
-    return response
-
-
-def build_image_preview_response(f, fpath):
-    response = make_response(render_template(
-        "image_preview.html",
-        download_url=url_for("download", path=f.getname()),
-        media_url=url_for("raw", path=f.getname()),
-        filename=f.getdownloadname(),
-    ))
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Robots-Tag"] = "noindex"
-    return response
+    )
 
 
 CSV_BLOCK_ROWS = 200
@@ -1345,17 +1321,13 @@ def build_csv_preview_response(f, fpath):
         rows, cols, stopped, _ = csv_index(fpath)
     except FileNotFoundError:
         abort(404)
-    response = make_response(render_template(
-        "csv_preview.html",
+    return build_preview_response(
+        f, fpath, "csv_preview.html",
         rows=rows,
         cols=cols,
         stopped=stopped,
-        download_url=url_for("download", path=f.getname()),
         data_url=url_for("csv_data", path=f.getname()),
-    ))
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["X-Robots-Tag"] = "noindex"
-    return response
+    )
 
 
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -1539,19 +1511,26 @@ def get(path):
         return build_file_response(f, fpath)
 
     if should_render_markdown(f):
-        return build_markdown_preview_response(f, fpath)
+        return build_preview_response(
+            f, fpath, "markdown_preview.html",
+            content=render_markdown(fpath.read_text(encoding="utf-8", errors="replace")),
+        )
 
     if should_preview_video(f):
         return build_video_preview_response(f, fpath)
 
     if should_preview_image(f):
-        return build_image_preview_response(f, fpath)
+        return build_preview_response(
+            f, fpath, "image_preview.html", media_url=url_for("raw", path=f.getname()),
+        )
 
     if should_preview_pdf(f):
         return build_file_response(f, fpath, inline=True)
 
     if should_preview_file(f):
-        return build_preview_response(f, fpath)
+        return build_preview_response(
+            f, fpath, "preview.html", content=fpath.read_text(encoding="utf-8", errors="replace"),
+        )
 
     return build_file_response(f, fpath)
 
