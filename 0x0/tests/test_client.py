@@ -109,6 +109,18 @@ def test_models_have_link_and_file_audit(client):
         assert audit.created_at is not None
 
 
+@pytest.mark.parametrize('path, status', [('/', 200), ('/missing.txt', 404)])
+def test_html_theme(client, path, status):
+    response = client.get(path)
+    assert response.status_code == status
+    html = response.get_data(as_text=True)
+    assert 'prefers-color-scheme: dark' in html
+    assert '<pre>' in html
+    if path == '/':
+        assert 'THE NULL POINTER' in html
+        assert 'FILE RETENTION PERIOD' in html
+
+
 def test_client(client):
     payloads = [
         ({ "file" : (BytesIO(b"hello"), "hello.txt") }, 200),
