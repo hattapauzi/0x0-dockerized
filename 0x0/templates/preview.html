@@ -1,4 +1,6 @@
 {% extends "preview_base.html" %}
 {% block preview %}
-  <main style="padding: 0 var(--gutter) var(--gutter)"><pre>{{ content }}</pre></main>
+  <main style="padding: 0 var(--gutter) var(--gutter)">
+    <pre tabindex="0" role="region" aria-label="File contents">{{ content }}</pre>
+  </main>
 {% endblock %}

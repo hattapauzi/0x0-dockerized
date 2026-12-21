@@ -6,6 +6,7 @@
       --gutter: clamp(1rem, 3vw, 2rem);
       display: flex;
       flex-direction: column;
+      height: 100vh;
       height: 100dvh;
       padding: 0;
     }
@@ -23,7 +24,13 @@
       gap: 0.2rem 1rem;
       overflow-wrap: anywhere;
     }
-    header h1 { margin: 0; font-size: 1rem; font-weight: 600; }
+    header h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+      max-height: 3em;
+      overflow: auto;
+    }
     .meta { margin: 0; color: var(--muted); font-size: 0.875rem; }
     header a { color: inherit; text-underline-offset: 0.2em; padding: 0.625rem 0; }
     .media {
@@ -31,7 +38,7 @@
       grid-template: minmax(0, 1fr) / minmax(0, 1fr);
       place-items: center;
       flex: 1;
-      min-height: 10rem;
+      min-height: min(6rem, 30vh);
       padding: 0 var(--gutter) var(--gutter);
     }
     .media img, .media video {
@@ -46,7 +53,7 @@
 {% block body %}
   <header>
     <div>
-      <h1>{{ title }}</h1>
+      <h1 tabindex="0">{{ title }}</h1>
       <p class="meta">{{ description }}{% block details %}{% endblock %}</p>
     </div>
     <a href="{{ download_url }}">Download</a>
