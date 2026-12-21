@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}The Null Pointer{% endblock %}</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #fff;
+      --fg: #000;
+      --muted: #595959;
+      --border: #ddd;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #000;
+        --fg: #fff;
+        --muted: #bbb;
+        --border: #383838;
+      }
+    }
+    body {
+      background: var(--bg);
+      color: var(--fg);
+      font: 1rem/1.5 system-ui, sans-serif;
+      margin: 0;
+      padding: clamp(1rem, 3vw, 2rem);
+    }
+    pre { margin: 0; overflow: auto; }
+  </style>
+  {% block head %}{% endblock %}
+</head>
+<body>
+{% block body %}{% endblock %}
+</body>
+</html>

@@ -104,6 +104,8 @@ console.log('Uploaded to:', fileUrl);
 
 Return an uploaded file or render a browser preview from its MIME type and extension.
 
+Like `/`, HTML previews follow the browser's light or dark theme. The top row shows the original filename, size, and a single Download link. Images show dimensions after loading; fully indexed CSV files also show row and column counts.
+
 - **URL:** `/<link><extension>`
 - **Method:** `GET`
 
@@ -167,10 +169,10 @@ flowchart TD
    Sets `X-Content-Type-Options: nosniff`.
 
 4. Video preview (`video/*` files).
-   Renders `video_preview.html` with a native `<video controls playsinline preload="metadata">` player constrained with `max-height: 80vh; object-fit: contain;`.
+   Renders `video_preview.html` with a native `<video controls playsinline preload="metadata">` player fitted to the space below the header without cropping.
    The player source is `/raw/<link><extension>`, which streams video inline with HTTP Range support (`206 Partial Content`).
    When a poster thumbnail is available, the `<video>` element sets `poster="/thumb/<link><extension>/poster.jpg"`.
-   Displays the original filename, available stats (size, duration, and resolution joined with `·`), a top Download link, and a fallback download message if native playback fails.
+   The top row includes duration and resolution when available.
    Includes Open Graph (`og:type="video.other"`, `og:site_name`, `og:url`, `og:title`, `og:description`, `og:video*`, and `og:image*` when a poster exists) and Twitter Card (`summary_large_image` with a poster, or `summary` without one) metadata, plus `theme-color`.
    If metadata/thumbnail extraction is busy, times out, or `ffmpeg`/`ffprobe` is unavailable, the route degrades immediately to a basic `200 OK` preview without blocking.
    Sets `X-Content-Type-Options: nosniff` and `X-Robots-Tag: noindex`.

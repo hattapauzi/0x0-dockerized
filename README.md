@@ -13,10 +13,11 @@ A self-hosted file host based on [0x0 / The Null Pointer](https://0x0.st). It ru
 - Upload files with `multipart/form-data` from `curl`, a browser, or a script.
 - Canonical public URLs are 64-character hexadecimal HMAC-SHA256 digests of a server secret, file hash, extension, and original filename. Without the secret, a guessed URL does not tell you whether a file exists. The same bytes, extension, and filename always produce the same link.
 - Legacy 12-character random tokens return `301 Moved Permanently` to the canonical 64-hex URL.
+- The homepage and HTML previews follow the browser theme (white in light mode, black in dark mode). Previews show the original filename, size, and a Download link above the file.
 - Browser previews:
   - Markdown (`.md`): server-rendered Markdown with Bleach HTML sanitization, tables, and client-side Mermaid diagrams.
   - CSV (`.csv`): virtualized table grid with on-disk block seeking (`.csv-index`), row and column jump boxes, adaptive column widths, and a paginated JSON tile/cell API (`GET /csv/`).
-  - Video (`video/*`): HTML5 `<video>` player with `playsinline`, fallback download link, Open Graph / Twitter Card embed metadata, and on-demand JPEG poster thumbnails via `ffmpeg`/`ffprobe` (best-effort compatibility across Discord, WhatsApp, Telegram, Slack, X, and similar clients). Bytes stream inline from `/raw/` with HTTP byte-range seeking (`206 Partial Content`).
+  - Video (`video/*`): HTML5 `<video>` player with `playsinline`, duration and resolution when available, Open Graph / Twitter Card embed metadata, and on-demand JPEG poster thumbnails via `ffmpeg`/`ffprobe` (best-effort compatibility across Discord, WhatsApp, Telegram, Slack, X, and similar clients). Bytes stream inline from `/raw/` with HTTP byte-range seeking (`206 Partial Content`).
   - Raster images (`image/*` except SVG): `<img>` preview. Bytes are served inline from `/raw/`.
   - PDF (`application/pdf`): served inline with `Content-Disposition: inline`, so the browser's built-in PDF viewer handles display and download.
   - Plain text (`text/*`): `<pre>` preview.
@@ -91,7 +92,7 @@ curl -F'file=@document.md;filename=architecture-spec.md' https://your-domain.exa
 - View / preview: `GET /<link><ext>` (for example `https://your-domain.example/e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.md`)
   - `.md` files render a sanitized Markdown preview with Mermaid diagrams and a Download link. HTML documents named `.md` stay download-only.
   - `.csv` files render a virtualized CSV table preview with jump boxes and a Download link, even when libmagic detects HTML in a cell.
-  - `video/*` files render an HTML5 video preview with `playsinline`, a fallback download message, Open Graph / Twitter Card embed metadata, and an optional on-demand poster thumbnail.
+  - `video/*` files render an HTML5 video preview with `playsinline`, Open Graph / Twitter Card embed metadata, and an optional on-demand poster thumbnail.
   - Raster images render an `<img>` preview (SVG stays download-only).
   - PDFs open directly in the browser's built-in PDF viewer (inline bytes, viewer supplies its own download button).
   - `text/*` files render a plain text preview.

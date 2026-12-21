@@ -1,0 +1,62 @@
+{% extends "base.html" %}
+{% block title %}{{ title }}{% endblock %}
+{% block head %}
+  <style>
+    body {
+      --gutter: clamp(1rem, 3vw, 2rem);
+      display: flex;
+      flex-direction: column;
+      height: 100vh;
+      height: 100dvh;
+      padding: 0;
+    }
+    header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 1rem;
+      padding: 0.5rem var(--gutter);
+    }
+    header div {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: baseline;
+      gap: 0.2rem 1rem;
+      overflow-wrap: anywhere;
+    }
+    header h1 {
+      margin: 0;
+      font-size: 1rem;
+      font-weight: 600;
+      max-height: 3em;
+      overflow: auto;
+    }
+    .meta { margin: 0; color: var(--muted); font-size: 0.875rem; }
+    header a { color: inherit; text-underline-offset: 0.2em; padding: 0.625rem 0; }
+    .media {
+      display: grid;
+      grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+      place-items: center;
+      flex: 1;
+      min-height: min(6rem, 30vh);
+      padding: 0 var(--gutter) var(--gutter);
+    }
+    .media img, .media video {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+    }
+    .media video { width: 100%; }
+  </style>
+  {% block preview_head %}{% endblock %}
+{% endblock %}
+{% block body %}
+  <header>
+    <div>
+      <h1 tabindex="0">{{ title }}</h1>
+      <p class="meta">{{ description }}{% block details %}{% endblock %}</p>
+    </div>
+    <a href="{{ download_url }}">Download</a>
+  </header>
+  {% block preview %}{% endblock %}
+{% endblock %}

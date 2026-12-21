@@ -77,6 +77,8 @@ All tests should pass. They cover uploads, HMAC derivation, CSV indexing and vir
 │   ├── migrations/               # Alembic database migration scripts
 │   │   └── versions/             # Migration revision files (0d5b8c4b9f0d, a1b2c3d4e5f6, b2c3d4e5f6a7)
 │   ├── templates/                # Server-rendered Jinja2 HTML templates
+│   │   ├── base.html             # Shared light/dark theme
+│   │   ├── preview_base.html     # File details and Download link
 │   │   ├── index.html            # Landing / retention ASCII info page
 │   │   ├── preview.html          # Plain text preview template
 │   │   ├── markdown_preview.html # Markdown + Mermaid.js preview template

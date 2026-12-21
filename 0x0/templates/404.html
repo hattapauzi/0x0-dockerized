@@ -1,5 +1,7 @@
+{% extends "base.html" %}
+{% block body %}
 {% set pid = range(20,100)|random %}
-<pre>Process {{ pid }} stopped
+<pre tabindex="0" role="region" aria-label="File not found">Process {{ pid }} stopped
 * thread #1: tid = {{ pid }}, {{ "{:#018x}".format(id(g)) }}, name = 'fhost'
     frame #0:
 Process {{ pid }} stopped
@@ -13,3 +15,4 @@ Process {{ pid }} stopped
    141               ctx->serve_file_id(obj->id);
    142               break;
 (lldb) q</pre>
+{% endblock %}
