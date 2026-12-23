@@ -33,6 +33,7 @@
     }
     .meta { margin: 0; color: var(--muted); font-size: 0.875rem; }
     header a { color: inherit; text-underline-offset: 0.2em; padding: 0.625rem 0; }
+    header .actions { display: flex; gap: 1rem; flex-shrink: 0; }
     .media {
       display: grid;
       grid-template: minmax(0, 1fr) / minmax(0, 1fr);
@@ -56,7 +57,7 @@
       <h1 tabindex="0">{{ title }}</h1>
       <p class="meta">{{ description }}{% block details %}{% endblock %}</p>
     </div>
-    <a href="{{ download_url }}">Download</a>
+    <div class="actions">{% block actions %}{% endblock %}<a href="{{ download_url }}">Download</a></div>
   </header>
   {% block preview %}{% endblock %}
 {% endblock %}

@@ -515,7 +515,40 @@ MINIMAL_PDF = (
 )
 
 
-def test_pdf_upload_served_inline_for_native_viewer(client):
+def _make_valid_pdf(num_pages=2):
+    """Build a minimal valid multi-page PDF that poppler (pdfinfo/pdftoppm) parses."""
+    objs = []
+    # 1: Catalog
+    objs.append(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+    # 2: Pages
+    kids = " ".join(f"{3 + i} 0 R" for i in range(num_pages)).encode("ascii")
+    objs.append(
+        b"2 0 obj\n<< /Type /Pages /Kids [ " + kids + b" ] /Count "
+        + str(num_pages).encode("ascii") + b" >>\nendobj\n"
+    )
+    # 3..: Page objects
+    for i in range(num_pages):
+        objs.append(
+            f"{3 + i} 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] >>\nendobj\n".encode("ascii")
+        )
+
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(len(out))
+        out.extend(obj)
+    xref_pos = len(out)
+    out.extend(f"xref\n0 {len(offsets)}\n".encode("ascii"))
+    out.extend(b"0000000000 65535 f \n")
+    for off in offsets[1:]:
+        out.extend(f"{off:010d} 00000 n \n".encode("ascii"))
+    out.extend(
+        f"trailer\n<< /Size {len(offsets)} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    return bytes(out)
+
+
+def test_pdf_upload_renders_preview_with_embed_and_raw_inline(client):
     rv = client.post(
         "/",
         buffered=True,
@@ -527,10 +560,22 @@ def test_pdf_upload_served_inline_for_native_viewer(client):
     preview = client.get(file_path)
 
     assert preview.status_code == 200
-    assert preview.mimetype == "application/pdf"
-    assert preview.headers["Content-Disposition"] == 'inline; filename="doc.pdf"'
+    assert preview.mimetype == "text/html"
     assert preview.headers["X-Content-Type-Options"] == "nosniff"
-    assert preview.get_data() == MINIMAL_PDF
+    assert preview.headers["X-Robots-Tag"] == "noindex"
+    html = preview.get_data(as_text=True)
+    assert f'<iframe src="/raw/{file_path}"' in html
+    assert f'href="/raw/{file_path}"' in html
+    assert f'href="/download/{file_path}"' in html
+    assert 'property="og:title" content="doc.pdf"' in html
+    assert 'name="twitter:card" content="summary"' in html
+    assert "PDF · " in html
+
+    raw = client.get(f"/raw/{file_path}")
+    assert raw.status_code == 200
+    assert raw.mimetype == "application/pdf"
+    assert raw.headers["Content-Disposition"] == 'inline; filename="doc.pdf"'
+    assert raw.get_data() == MINIMAL_PDF
 
     download = client.get(f"/download/{file_path}")
     assert download.status_code == 200
@@ -538,7 +583,8 @@ def test_pdf_upload_served_inline_for_native_viewer(client):
     assert download.headers["Content-Disposition"] == 'attachment; filename="doc.pdf"'
     assert download.get_data() == MINIMAL_PDF
 
-    assert client.get(f"/raw/{file_path}").status_code == 404
+    # Broken/minimal PDF without valid pages falls back cleanly with no thumbnail
+    assert client.get(f"/thumb/{file_path}/poster.jpg").status_code == 404
 
 
 def test_randomized_links_preserve_uploaded_filename_on_download(client):
@@ -2964,3 +3010,289 @@ def test_ffmpeg_integration_two_track_uses_v0(client, tmp_path):
     assert parsed.meta["og:video:height"] == "240"
     tw, th, _ = _assert_whatsapp_thumb_ok(client, preview_path)
     assert abs((tw / th) - (4 / 3)) < 0.05
+
+
+_HAS_POPPLER = bool(shutil.which("pdfinfo") and shutil.which("pdftoppm"))
+
+
+@pytest.mark.skipif(not _HAS_POPPLER, reason="poppler-utils not installed")
+def test_pdf_integration_generates_og_embed_and_page1_thumbnail(client):
+    pdf_bytes = _make_valid_pdf(num_pages=3)
+    rv = client.post(
+        "/",
+        buffered=True,
+        content_type="multipart/form-data",
+        data={"file": (BytesIO(pdf_bytes), "2026 Company Profile.pdf")},
+    )
+    assert rv.status_code == 200
+    file_path = get_uploaded_path(rv)
+
+    preview = client.get(file_path)
+    assert preview.status_code == 200
+    assert preview.mimetype == "text/html"
+    parsed = _parse_video_html(preview.get_data(as_text=True))
+    assert parsed.meta["og:type"] == "website"
+    assert parsed.meta["og:title"] == "2026 Company Profile.pdf"
+    assert "PDF · " in parsed.meta["og:description"]
+    assert "3 pages" in parsed.meta["og:description"]
+    assert parsed.meta["twitter:card"] == "summary_large_image"
+    assert parsed.meta["og:image"].endswith(f"/thumb/{file_path}/poster.jpg")
+    assert parsed.meta["og:image:type"] == "image/jpeg"
+    assert int(parsed.meta["og:image:width"]) > 0
+    assert int(parsed.meta["og:image:height"]) > 0
+
+    thumb = client.get(f"/thumb/{file_path}/poster.jpg")
+    assert thumb.status_code == 200
+    assert thumb.mimetype == "image/jpeg"
+    assert thumb.headers["Content-Disposition"] == 'inline; filename="poster.jpg"'
+    assert thumb.headers["X-Content-Type-Options"] == "nosniff"
+    assert thumb.get_data()[:2] == b"\xff\xd8"
+
+    # Cleanup removes orphaned .pdf-meta files when the PDF is removed
+    from cleanup import cleanup_expired
+
+    storage = Path(app.config["FHOST_STORAGE_PATH"])
+    pdf_meta_dir = storage / ".pdf-meta"
+    assert list(pdf_meta_dir.glob("*.jpg"))
+    assert list(pdf_meta_dir.glob("*.json"))
+    for item in storage.iterdir():
+        if item.is_file():
+            item.unlink()
+    cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"])
+    assert not list(pdf_meta_dir.glob("*.jpg"))
+    assert not list(pdf_meta_dir.glob("*.json"))
+
+
+def _make_tiny_jpeg_bytes(width=640, height=480, pad_bytes=0):
+    """Build a minimal valid JPEG header with SOF0 dimensions for unit tests."""
+    import struct
+    sof0 = b"\xff\xc0" + struct.pack(">HBHHB", 11, 8, height, width, 1) + b"\x01\x11\x00"
+    payload = b"\xff\xd8" + sof0 + b"\xff\xda" + (b"\x00" * pad_bytes) + b"\xff\xd9"
+    return payload
+
+
+def test_format_pdf_description_variants():
+    fhost = sys.modules["fhost"]
+    assert fhost.format_pdf_description(1024, None) == "PDF · 1.0 KB"
+    assert fhost.format_pdf_description(2048, {"pages": 1}) == "PDF · 2.0 KB · 1 page"
+    assert fhost.format_pdf_description(2048, {"pages": 25}) == "PDF · 2.0 KB · 25 pages"
+    assert fhost.format_pdf_description(2048, {"pages": True}) == "PDF · 2.0 KB"
+    assert fhost.format_pdf_description(2048, {"pages": 0}) == "PDF · 2.0 KB"
+
+
+def test_pdf_probe_handles_non_utf8_output(monkeypatch, tmp_path):
+    fhost = sys.modules["fhost"]
+    pdf_file = tmp_path / "latin1.pdf"
+    pdf_file.write_bytes(MINIMAL_PDF)
+
+    real_run = subprocess.run
+
+    def fake_run(cmd, **kwargs):
+        assert kwargs.get("encoding") == "utf-8"
+        assert kwargs.get("errors") == "replace"
+        # Run python3 to emit raw non-UTF-8 Latin-1 bytes + valid Pages line
+        return real_run(
+            [
+                sys.executable,
+                "-c",
+                r"import sys; sys.stdout.buffer.write(b'Title: Caf\xe9\nPages:          4\n')",
+            ],
+            **kwargs,
+        )
+
+    monkeypatch.setattr(fhost.subprocess, "run", fake_run)
+    status, info = fhost._probe_pdf(pdf_file, 2.0, None)
+    assert status == "ok"
+    assert info == {"pages": 4}
+
+
+def test_pdf_meta_states_unavailable_timeout_partial_sizecap_and_corrupt(client, monkeypatch):
+    fhost = sys.modules["fhost"]
+    storage = Path(app.config["FHOST_STORAGE_PATH"])
+    pdf_meta_dir = storage / ".pdf-meta"
+
+    def _upload(name, suffix_byte):
+        rv = client.post(
+            "/",
+            buffered=True,
+            content_type="multipart/form-data",
+            data={"file": (BytesIO(MINIMAL_PDF + suffix_byte), name)},
+        )
+        assert rv.status_code == 200
+        path = get_uploaded_path(rv)
+        link = path.split(".", 1)[0]
+        rec = File.query.filter_by(link=link).first()
+        return path, rec.sha256
+
+    # 1. Unavailable (pdfinfo missing) -> degraded 200, no cache written
+    path1, sha1 = _upload("unavail.pdf", b"%1")
+    monkeypatch.setattr(
+        fhost.subprocess, "run",
+        lambda *a, **kw: (_ for _ in ()).throw(FileNotFoundError("pdfinfo")),
+    )
+    resp = client.get(path1)
+    assert resp.status_code == 200
+    assert not (pdf_meta_dir / f"{sha1}.json").exists()
+    assert client.get(f"/thumb/{path1}/poster.jpg").status_code == 404
+
+    # 2. Timeout -> cached as retry with retry_after
+    path2, sha2 = _upload("timeout.pdf", b"%2")
+    monkeypatch.setattr(
+        fhost.subprocess, "run",
+        lambda *a, **kw: (_ for _ in ()).throw(subprocess.TimeoutExpired("pdfinfo", 2.0)),
+    )
+    assert client.get(path2).status_code == 200
+    cached = json.loads((pdf_meta_dir / f"{sha2}.json").read_text())
+    assert cached["status"] == "retry"
+    assert cached["retry_after"] > time.time()
+
+    # 3. Probe OK + pdftoppm fails -> partial with page count, summary card, 404 thumb
+    path3, sha3 = _upload("partial.pdf", b"%3")
+
+    def run_partial(cmd, **kw):
+        if cmd[0] == "pdfinfo":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 7\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="render error")
+
+    monkeypatch.setattr(fhost.subprocess, "run", run_partial)
+    resp3 = client.get(path3)
+    assert resp3.status_code == 200
+    parsed3 = _parse_video_html(resp3.get_data(as_text=True))
+    assert "7 pages" in parsed3.meta["og:description"]
+    assert parsed3.meta["twitter:card"] == "summary"
+    assert "og:image" not in parsed3.meta
+    assert client.get(f"/thumb/{path3}/poster.jpg").status_code == 404
+
+    # 4. Size cap re-encode (> 450 KB -> re-encoded smaller -> ok)
+    path4, sha4 = _upload("reencode.pdf", b"%4")
+    calls4 = []
+
+    def run_reencode(cmd, **kw):
+        if cmd[0] == "pdfinfo":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 1\n", stderr="")
+        calls4.append(cmd)
+        out_jpg = Path(cmd[-1] + ".jpg")
+        if len(calls4) == 1:
+            out_jpg.write_bytes(_make_tiny_jpeg_bytes(1280, 960, pad_bytes=460_000))
+        else:
+            out_jpg.write_bytes(_make_tiny_jpeg_bytes(960, 720, pad_bytes=10_000))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fhost.subprocess, "run", run_reencode)
+    resp4 = client.get(path4)
+    assert resp4.status_code == 200
+    assert len(calls4) == 2
+    assert "-cropbox" in calls4[0]
+    parsed4 = _parse_video_html(resp4.get_data(as_text=True))
+    assert "1 page" in parsed4.meta["og:description"]
+    assert parsed4.meta["og:image:width"] == "960"
+    assert parsed4.meta["og:image:height"] == "720"
+
+    # 5. Hard size cap (>= 580 KB even after re-encode -> permanent partial, no retry_after)
+    path5, sha5 = _upload("toobig.pdf", b"%5")
+
+    def run_toobig(cmd, **kw):
+        if cmd[0] == "pdfinfo":
+            return subprocess.CompletedProcess(cmd, 0, stdout="Pages: 2\n", stderr="")
+        Path(cmd[-1] + ".jpg").write_bytes(_make_tiny_jpeg_bytes(960, 720, pad_bytes=590_000))
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(fhost.subprocess, "run", run_toobig)
+    assert client.get(path5).status_code == 200
+    cached5 = json.loads((pdf_meta_dir / f"{sha5}.json").read_text())
+    assert cached5["status"] == "partial"
+    assert cached5["has_thumb"] is False
+    assert "retry_after" not in cached5
+
+    # 6. Corrupt JSON cache is unlinked and recovered
+    monkeypatch.setattr(fhost.subprocess, "run", run_reencode)
+    (pdf_meta_dir / f"{sha4}.json").write_text("{corrupt", encoding="utf-8")
+    calls4.clear()
+    assert client.get(path4).status_code == 200
+    assert len(calls4) == 2
+
+
+def test_pdf_shared_slots_busy_and_security_routes(client, monkeypatch):
+    import fcntl
+    from cleanup import cleanup_expired
+
+    fhost = sys.modules["fhost"]
+    storage = Path(app.config["FHOST_STORAGE_PATH"])
+
+    # XSS filename + valid upload
+    rv = client.post(
+        "/",
+        buffered=True,
+        content_type="multipart/form-data",
+        data={"file": (BytesIO(MINIMAL_PDF + b"%sec"), "report.pdf")},
+    )
+    assert rv.status_code == 200
+    path = get_uploaded_path(rv)
+    link = path.split(".", 1)[0]
+    rec = File.query.filter_by(link=link).first()
+    sha = rec.sha256
+    rec.original_name = 'report"><script>alert(1)</script>.pdf'
+    db.session.commit()
+
+    # Hold all shared extraction slots in .video-meta/.slots -> PDF gets busy (200 preview, 503 thumb)
+    app.config["FHOST_VIDEO_EXTRACT_CONCURRENCY"] = 1
+    slots_dir = storage / ".video-meta" / ".slots"
+    slots_dir.mkdir(parents=True, exist_ok=True)
+    lock_fh = open(slots_dir / "slot-0", "a+")
+    fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        resp = client.get(path)
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert "<script>alert(1)</script>" not in html
+        assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+        busy_thumb = client.get(f"/thumb/{path}/poster.jpg")
+        assert busy_thumb.status_code == 503
+        assert busy_thumb.headers["Retry-After"] == "5"
+    finally:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        lock_fh.close()
+
+    # X-Accel-Redirect on /thumb/ when cached
+    pdf_meta_dir = storage / ".pdf-meta"
+    pdf_meta_dir.mkdir(parents=True, exist_ok=True)
+    (pdf_meta_dir / f"{sha}.jpg").write_bytes(_make_tiny_jpeg_bytes(400, 300))
+    (pdf_meta_dir / f"{sha}.json").write_text(
+        json.dumps({"v": 1, "status": "ok", "pages": 2, "thumb_width": 400, "thumb_height": 300, "has_thumb": True}),
+        encoding="utf-8",
+    )
+    app.config["FHOST_USE_X_ACCEL_REDIRECT"] = True
+    try:
+        accel = client.get(f"/thumb/{path}/poster.jpg")
+        assert accel.status_code == 200
+        assert accel.headers["X-Accel-Redirect"].endswith(f"/.pdf-meta/{sha}.jpg")
+    finally:
+        app.config["FHOST_USE_X_ACCEL_REDIRECT"] = False
+
+    # Legacy token 301 redirects for /raw/ and /thumb/
+    rec = File.query.filter_by(link=link).first()
+    rec.token = "legacypdf123"
+    db.session.commit()
+    raw_redir = client.get("/raw/legacypdf123.pdf")
+    assert raw_redir.status_code == 301
+    assert raw_redir.headers["Location"].endswith(f"/raw/{path}")
+    thumb_redir = client.get("/thumb/legacypdf123.pdf/poster.jpg")
+    assert thumb_redir.status_code == 301
+    assert thumb_redir.headers["Location"].endswith(f"/thumb/{path}/poster.jpg")
+
+    # Moderated PDF returns 451 on /, /raw/, and /thumb/
+    rec = File.query.filter_by(link=link).first()
+    rec.removed = True
+    db.session.commit()
+    assert client.get(path).status_code == 451
+    assert client.get(f"/raw/{path}").status_code == 451
+    assert client.get(f"/thumb/{path}/poster.jpg").status_code == 451
+
+    # cleanup_expired respects temp_grace_seconds for .pdf-meta temp files
+    fresh_tmp = pdf_meta_dir / "deadbeef.tmp-1-1.jpg"
+    fresh_tmp.write_bytes(b"in-flight")
+    cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"], temp_grace_seconds=900)
+    assert fresh_tmp.is_file()
+    cleanup_expired(str(storage), app.config["MAX_CONTENT_LENGTH"], temp_grace_seconds=0)
+    assert not fresh_tmp.exists()

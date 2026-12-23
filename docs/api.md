@@ -11,8 +11,8 @@ This is the HTTP API for the 0x0-dockerized file host.
 - Legacy 12-character tokens return HTTP 301 to the canonical HMAC URL.
 - Browser previews for Markdown (`.md`), CSV (`.csv`), video (`video/*`), raster images, PDFs, and plain text (`text/*`).
 - `/download/` keeps the original filename.
-- `/raw/` serves raster image and video bytes inline for preview tags (`<img>` and `<video>`).
-- `/thumb/` serves cached JPEG poster thumbnails for video previews.
+- `/raw/` serves raster image, video, and PDF bytes inline for preview tags (`<img>`, `<video>`, and `<iframe>`).
+- `/thumb/` serves cached JPEG poster thumbnails for video and PDF previews.
 - Public file, preview, and media responses send `X-Robots-Tag: noindex`.
 - Identical bytes, extension, and filename reuse the existing link and refresh retention.
 - Retention follows a size curve. Cleanup prunes database rows and writes audit rows without IP addresses.
@@ -137,7 +137,7 @@ flowchart TD
     ROUTE -- ".md, not download-only" --> MD["Render Markdown Preview\n(HTML + Mermaid.js + Download Link)"]
     ROUTE -- "video/* MIME" --> VID["Render Video Player Preview\n(HTML5 <video> + /raw/ + /thumb/)"]
     ROUTE -- "raster image/*" --> IMG["Render Image Preview\n(<img> + /raw/ inline bytes)"]
-    ROUTE -- "application/pdf" --> PDF["Serve PDF Inline\n(native viewer + its download button)"]
+    ROUTE -- "application/pdf" --> PDF["Render PDF Preview\n(<iframe> + /raw/ + /thumb/)"]
     ROUTE -- "text/* MIME" --> TXT["Render Plain Text Preview\n(<pre> + Download Link)"]
     ROUTE -- "Other / Binary" --> BIN["Direct Attachment Download\n(Content-Disposition: attachment)"]
 ```
@@ -183,9 +183,11 @@ flowchart TD
    A Download link points to `/download/<link><extension>`.
    Sets `X-Content-Type-Options: nosniff`.
 
-6. PDF (`application/pdf`).
-   Served directly with `Content-Type: application/pdf` and `Content-Disposition: inline`, so the browser's built-in viewer renders it full-page with its own toolbar and download button. No wrapper template, no `/raw/` hop.
-   Sets `X-Content-Type-Options: nosniff`.
+6. PDF preview (`application/pdf`).
+   Renders `pdf_preview.html` with an `<iframe>` pointing to `/raw/<link><extension>` (`Content-Disposition: inline`), plus Open and Download links in the top bar (so mobile browsers without inline PDF iframes can open `/raw/` directly).
+   When a page-1 thumbnail is available, includes Open Graph (`og:type="website"`, `og:site_name`, `og:url`, `og:title`, `og:description` with size and page count, `og:image*` pointing to `/thumb/<link><extension>/poster.jpg`) and Twitter Card (`summary_large_image`, or `summary` without a thumbnail) metadata, plus `theme-color`.
+   If metadata/thumbnail extraction is busy, times out, or `pdfinfo`/`pdftoppm` is unavailable, degrades immediately to a `200 OK` preview without blocking.
+   Sets `X-Content-Type-Options: nosniff` and `X-Robots-Tag: noindex`.
    Browser PDF engines can still have bugs; this is not a malware scanner.
 
 7. Plain text preview (`text/*` files that are not `.md`, `.csv`, HTML, XML, or JavaScript).
@@ -248,15 +250,15 @@ Saves the file as `project-overview.md`.
 
 ---
 
-### 4. Inline media (raster images and videos)
+### 4. Inline media (raster images, videos, and PDFs)
 
-Serve raster image or video bytes inline for preview pages and embedded players.
+Serve raster image, video, or PDF bytes inline for preview pages and embedded viewers.
 
 - **URL:** `/raw/<link><extension>`
 - **Method:** `GET`, `HEAD`
 
 #### Behavior
-- Serves raster images (`image/*` except SVG) and videos (`video/*`).
+- Serves raster images (`image/*` except SVG), videos (`video/*`), and PDFs (`application/pdf`).
 - Returns `404 Not Found` for download-only types (HTML, SVG, XML, JavaScript) and all other MIME types.
 - Legacy 12-character tokens return `301 Moved Permanently` to the canonical `/raw/<link><extension>` URL (or `451` if moderated, `404` if missing).
 - Supports HTTP `Range` (`206 Partial Content`), returns `416 Range Not Satisfiable` for invalid ranges, and supports `HEAD` with matching headers and an empty body.
@@ -273,15 +275,15 @@ Serve raster image or video bytes inline for preview pages and embedded players.
 
 ---
 
-### 5. Video poster thumbnail
+### 5. Video and PDF poster thumbnail
 
-Serve the cached JPEG poster frame generated on-demand for a video upload.
+Serve the cached JPEG poster image generated on-demand for a video (extracted frame) or PDF (page 1) upload.
 
 - **URL:** `/thumb/<link><extension>/poster.jpg`
 - **Method:** `GET`
 
 #### Behavior
-- Unknown link, missing payload, non-video file, download-only file, missing poster, or an invalid trailing path segment (only `poster.jpg` or no extra segment is accepted) returns `404 Not Found`.
+- Unknown link, missing payload, non-video/non-PDF file, download-only file, missing poster, or an invalid trailing path segment (only `poster.jpg` or no extra segment is accepted) returns `404 Not Found`.
 - Removed/moderated videos return `451 Unavailable For Legal Reasons` with no redirect.
 - Legacy 12-character tokens return `301 Moved Permanently` to the canonical `/thumb/<link><extension>/poster.jpg` URL.
 - If all extraction slots or the per-video extraction lock are currently busy, returns `503 Service Unavailable` with `Retry-After: 5` and `Cache-Control: no-store`.

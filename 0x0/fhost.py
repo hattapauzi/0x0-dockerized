@@ -476,15 +476,20 @@ def render_markdown(content):
     return Markup(render_markdown_with_mermaid(sanitized_html, mermaid_diagrams))
 
 
-def build_preview_response(f, fpath, template, *, video=None, **context):
+def build_preview_response(f, fpath, template, *, video=None, pdf=None, **context):
     try:
         size = fpath.stat().st_size
     except FileNotFoundError:
         abort(404)
+    description = (
+        format_pdf_description(size, pdf)
+        if pdf is not None
+        else format_preview_description(size, video)
+    )
     response = make_response(render_template(
         template,
         title=f.getdownloadname(),
-        description=format_preview_description(size, video),
+        description=description,
         download_url=url_for("download", path=f.getname()),
         **context,
     ))
@@ -516,6 +521,10 @@ _FFMPEG_IO_ERROR_MARKERS = (
 
 def _video_meta_dir():
     return Path(app.config["FHOST_STORAGE_PATH"]) / ".video-meta"
+
+
+def _pdf_meta_dir():
+    return Path(app.config["FHOST_STORAGE_PATH"]) / ".pdf-meta"
 
 
 def _validated_embed_color(color):
@@ -672,14 +681,14 @@ def _unlink_quiet(path):
         pass
 
 
-def _read_video_meta_cache(meta_dir, sha):
+def _read_video_meta_cache(meta_dir, sha, *, version=VIDEO_META_VERSION, kind="video"):
     meta_path = meta_dir / f"{sha}.json"
     try:
         raw = meta_path.read_text(encoding="utf-8")
     except FileNotFoundError:
         return None
     except OSError as exc:
-        app.logger.warning("Failed reading video meta cache for %s: %s", sha, exc)
+        app.logger.warning("Failed reading %s meta cache for %s: %s", kind, sha, exc)
         return None
 
     try:
@@ -690,7 +699,7 @@ def _read_video_meta_cache(meta_dir, sha):
 
     if (
         not isinstance(data, dict)
-        or data.get("v") != VIDEO_META_VERSION
+        or data.get("v") != version
         or data.get("status") not in _VIDEO_META_STATUSES
         or not isinstance(data.get("has_thumb"), bool)
     ):
@@ -717,7 +726,7 @@ def _read_video_meta_cache(meta_dir, sha):
     return data
 
 
-def _write_video_meta_json(meta_dir, sha, payload):
+def _write_video_meta_json(meta_dir, sha, payload, *, kind="video"):
     tmp = meta_dir / f"{sha}.tmp-{os.getpid()}-{threading.get_ident()}.json"
     target = meta_dir / f"{sha}.json"
     try:
@@ -727,7 +736,7 @@ def _write_video_meta_json(meta_dir, sha, payload):
         _unlink_quiet(tmp)
     except OSError as exc:
         _unlink_quiet(tmp)
-        app.logger.warning("Failed writing video meta cache for %s: %s", sha, exc)
+        app.logger.warning("Failed writing %s meta cache for %s: %s", kind, sha, exc)
 
 
 def _probe_video(fpath, timeout, preexec_fn):
@@ -1112,6 +1121,290 @@ def build_video_preview_response(f, fpath):
     )
 
 
+PDF_META_VERSION = 1
+_PDFINFO_PAGES_RE = re.compile(r"^Pages:\s+(\d+)\s*$", re.MULTILINE)
+
+
+def format_pdf_description(size_bytes, meta=None):
+    parts = ["PDF", _format_file_size(size_bytes)]
+    if meta:
+        pages = meta.get("pages")
+        if isinstance(pages, int) and not isinstance(pages, bool) and pages > 0:
+            parts.append(f"{pages} page" if pages == 1 else f"{pages} pages")
+    return " \u00b7 ".join(parts)
+
+
+def _probe_pdf(fpath, timeout, preexec_fn):
+    cmd = ["pdfinfo", str(fpath)]
+    try:
+        proc = subprocess.run(
+            cmd,
+            shell=False,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            preexec_fn=preexec_fn,
+        )
+    except FileNotFoundError:
+        return "unavailable", None
+    except subprocess.TimeoutExpired:
+        return "timeout", None
+    except (OSError, MemoryError):
+        return "unavailable", None
+    except subprocess.SubprocessError:
+        return "failed", None
+
+    if proc.returncode != 0:
+        return "failed", None
+
+    match = _PDFINFO_PAGES_RE.search(proc.stdout or "")
+    if not match:
+        return "failed", None
+    pages = int(match.group(1))
+    if pages <= 0:
+        return "failed", None
+    return "ok", {"pages": pages}
+
+
+def _extract_pdf_thumbnail(fpath, tmp_jpg, deadline, preexec_fn):
+    def _run_pdftoppm(scale_to, quality, timeout, out_jpg):
+        prefix = str(out_jpg.with_suffix(""))
+        cmd = [
+            "pdftoppm", "-jpeg", "-jpegopt", f"quality={quality}",
+            "-cropbox", "-f", "1", "-l", "1", "-singlefile",
+            "-scale-to", str(scale_to),
+            str(fpath), prefix,
+        ]
+        try:
+            proc = subprocess.run(
+                cmd,
+                shell=False,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+                preexec_fn=preexec_fn,
+            )
+        except (FileNotFoundError, OSError, MemoryError):
+            return "unavailable"
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError):
+            return "retry"
+        if proc.returncode != 0:
+            err = (proc.stderr or "").lower()
+            if any(marker in err for marker in _FFMPEG_IO_ERROR_MARKERS):
+                return "unavailable"
+            return "retry"
+        return "ok"
+
+    def _file_size(path):
+        try:
+            return path.stat().st_size if path.is_file() else 0
+        except OSError:
+            return -1
+
+    remaining = deadline - time.monotonic()
+    if remaining < 0.5:
+        return "retry", None
+    status = _run_pdftoppm(1280, 85, min(2.5, remaining), tmp_jpg)
+    if status == "unavailable":
+        return "unavailable", None
+    if status != "ok":
+        return "retry", None
+
+    size = _file_size(tmp_jpg)
+    if size < 0:
+        return "unavailable", None
+    if size == 0:
+        return "retry", None
+
+    if size > VIDEO_THUMB_REENCODE_BYTES:
+        remaining = deadline - time.monotonic()
+        if remaining >= 0.5:
+            re_jpg = tmp_jpg.with_name(f"{tmp_jpg.stem}.re.jpg")
+            try:
+                re_status = _run_pdftoppm(960, 70, min(1.5, remaining), re_jpg)
+                if re_status == "unavailable":
+                    app.logger.warning(
+                        "PDF thumbnail re-encode unavailable for %s; keeping initial page",
+                        fpath.name,
+                    )
+                elif re_status == "ok":
+                    re_size = _file_size(re_jpg)
+                    if re_size > 0:
+                        try:
+                            os.replace(str(re_jpg), str(tmp_jpg))
+                            size = re_size
+                        except OSError as exc:
+                            app.logger.warning(
+                                "Failed replacing re-encoded PDF thumbnail for %s: %s; keeping initial page",
+                                fpath.name,
+                                exc,
+                            )
+            finally:
+                _unlink_quiet(re_jpg)
+
+    if size >= VIDEO_THUMB_HARD_MAX_BYTES:
+        _unlink_quiet(tmp_jpg)
+        return "size_exceeded", None
+
+    thumb_w, thumb_h = _parse_jpeg_dimensions(tmp_jpg)
+    if not (thumb_w and thumb_h):
+        return "retry", None
+
+    return "ok", (thumb_w, thumb_h)
+
+
+def pdf_meta(fpath):
+    meta_dir = _pdf_meta_dir()
+    sha = fpath.name
+    cached = _read_video_meta_cache(meta_dir, sha, version=PDF_META_VERSION, kind="PDF")
+    if cached is not None:
+        return cached
+
+    pdf_fd = open(fpath, "rb")
+    slot_fd = None
+    tmp_jpg = None
+    try:
+        try:
+            meta_dir.mkdir(parents=True, exist_ok=True)
+            slot_fd = _acquire_video_slot(
+                _video_meta_dir(),
+                _config_int("FHOST_VIDEO_EXTRACT_CONCURRENCY", 2, min_value=1),
+            )
+        except OSError as exc:
+            app.logger.warning("PDF metadata cache unavailable for %s: %s", sha, exc)
+            return {"v": PDF_META_VERSION, "status": "unavailable", "has_thumb": False}
+        if slot_fd is None:
+            return {"v": PDF_META_VERSION, "status": "busy", "has_thumb": False}
+
+        try:
+            fcntl.flock(pdf_fd.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                return {"v": PDF_META_VERSION, "status": "busy", "has_thumb": False}
+            app.logger.warning("PDF lock failed for %s: %s", sha, exc)
+            return {"v": PDF_META_VERSION, "status": "unavailable", "has_thumb": False}
+
+        cached = _read_video_meta_cache(meta_dir, sha, version=PDF_META_VERSION, kind="PDF")
+        if cached is not None:
+            return cached
+
+        budget = _config_float_pos("FHOST_VIDEO_EXTRACT_BUDGET", 4.0)
+        deadline = time.monotonic() + budget
+        cooldown = _config_int("FHOST_VIDEO_RETRY_COOLDOWN", 300, min_value=0)
+        preexec_fn = _make_rlimit_preexec(_config_int("FHOST_VIDEO_MAX_MEMORY_MB", 768, min_value=0))
+
+        probe_timeout = min(2.0, deadline - time.monotonic())
+        if probe_timeout <= 0:
+            payload = {
+                "v": PDF_META_VERSION,
+                "status": "retry",
+                "has_thumb": False,
+                "retry_after": time.time() + cooldown,
+            }
+            _write_video_meta_json(meta_dir, sha, payload, kind="PDF")
+            return payload
+
+        probe_status, probe_info = _probe_pdf(fpath, probe_timeout, preexec_fn)
+        if probe_status == "unavailable":
+            return {"v": PDF_META_VERSION, "status": "unavailable", "has_thumb": False}
+        if probe_status == "timeout":
+            payload = {
+                "v": PDF_META_VERSION,
+                "status": "retry",
+                "has_thumb": False,
+                "retry_after": time.time() + cooldown,
+            }
+            _write_video_meta_json(meta_dir, sha, payload, kind="PDF")
+            return payload
+        if probe_status != "ok" or probe_info is None:
+            payload = {
+                "v": PDF_META_VERSION,
+                "status": "failed",
+                "has_thumb": False,
+            }
+            _write_video_meta_json(meta_dir, sha, payload, kind="PDF")
+            return payload
+
+        pages = probe_info["pages"]
+        base_partial = {
+            "v": PDF_META_VERSION,
+            "status": "partial",
+            "pages": pages,
+            "has_thumb": False,
+        }
+
+        tmp_jpg = meta_dir / f"{sha}.tmp-{os.getpid()}-{threading.get_ident()}.jpg"
+        thumb_status, thumb_dims = _extract_pdf_thumbnail(
+            fpath, tmp_jpg, deadline, preexec_fn,
+        )
+        if thumb_status == "ok" and thumb_dims is not None:
+            thumb_w, thumb_h = thumb_dims
+            target_jpg = meta_dir / f"{sha}.jpg"
+            try:
+                os.replace(str(tmp_jpg), str(target_jpg))
+                tmp_jpg = None
+            except OSError as exc:
+                app.logger.warning("Failed storing PDF thumbnail for %s: %s", sha, exc)
+                return base_partial
+            payload = {
+                "v": PDF_META_VERSION,
+                "status": "ok",
+                "pages": pages,
+                "thumb_width": thumb_w,
+                "thumb_height": thumb_h,
+                "has_thumb": True,
+            }
+            _write_video_meta_json(meta_dir, sha, payload, kind="PDF")
+            return payload
+        if thumb_status == "size_exceeded":
+            _write_video_meta_json(meta_dir, sha, base_partial, kind="PDF")
+            return base_partial
+        if thumb_status == "unavailable":
+            return base_partial
+
+        retry_partial = dict(base_partial, retry_after=time.time() + cooldown)
+        _write_video_meta_json(meta_dir, sha, retry_partial, kind="PDF")
+        return retry_partial
+    finally:
+        if tmp_jpg is not None:
+            _unlink_quiet(tmp_jpg)
+        if slot_fd is not None:
+            slot_fd.close()
+        pdf_fd.close()
+
+
+def build_pdf_preview_response(f, fpath):
+    try:
+        meta = pdf_meta(fpath)
+    except FileNotFoundError:
+        abort(404)
+
+    scheme = app.config.get("PREFERRED_URL_SCHEME") or request.scheme or "https"
+    has_thumb = bool(meta.get("has_thumb")) and (_pdf_meta_dir() / f"{f.sha256}.jpg").is_file()
+    thumb_path = f"{f.getname()}/poster.jpg"
+
+    return build_preview_response(
+        f, fpath, "pdf_preview.html",
+        pdf=meta,
+        site_name=app.config.get("FHOST_SITE_NAME") or request.host,
+        embed_color=_validated_embed_color(app.config.get("FHOST_EMBED_COLOR")),
+        og_url=url_for("get", path=f.getname(), _external=True, _scheme=scheme),
+        og_image_url=(
+            url_for("thumb", path=thumb_path, _external=True, _scheme=scheme)
+            if has_thumb else None
+        ),
+        thumb_width=meta.get("thumb_width") if has_thumb else None,
+        thumb_height=meta.get("thumb_height") if has_thumb else None,
+        media_url=url_for("raw", path=f.getname()),
+    )
+
+
 CSV_BLOCK_ROWS = 200
 CSV_TILE_COLS = 50
 CSV_CELL_PREVIEW_CHARS = 50
@@ -1391,7 +1684,9 @@ def raw(path):
     f, fpath, is_legacy, extra = lookup_file(path)
     if is_legacy:
         return _make_legacy_redirect("raw", f, extra)
-    if is_download_only(f) or not (should_preview_image(f) or should_preview_video(f)):
+    if is_download_only(f) or not (
+        should_preview_image(f) or should_preview_video(f) or should_preview_pdf(f)
+    ):
         abort(404)
     return build_file_response(f, fpath, inline=True)
 
@@ -1403,10 +1698,18 @@ def thumb(path):
         abort(404)
     if is_legacy:
         return _make_legacy_redirect("thumb", f, extra or "poster.jpg")
-    if is_download_only(f) or not should_preview_video(f):
+    if is_download_only(f):
+        abort(404)
+    if should_preview_video(f):
+        meta_fn = video_meta
+        meta_dir = _video_meta_dir()
+    elif should_preview_pdf(f):
+        meta_fn = pdf_meta
+        meta_dir = _pdf_meta_dir()
+    else:
         abort(404)
     try:
-        meta = video_meta(fpath)
+        meta = meta_fn(fpath)
     except FileNotFoundError:
         abort(404)
     if meta.get("status") == "busy":
@@ -1420,7 +1723,6 @@ def thumb(path):
                 "X-Robots-Tag": "noindex",
             },
         )
-    meta_dir = _video_meta_dir()
     thumb_path = meta_dir / f"{f.sha256}.jpg"
     if not meta.get("has_thumb") or not thumb_path.is_file():
         abort(404)
@@ -1525,7 +1827,7 @@ def get(path):
         )
 
     if should_preview_pdf(f):
-        return build_file_response(f, fpath, inline=True)
+        return build_pdf_preview_response(f, fpath)
 
     if should_preview_file(f):
         return build_preview_response(

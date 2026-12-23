@@ -45,7 +45,7 @@ def cleanup_expired(storage_path, maxs, mind=30, maxd=365, temp_grace_seconds=TE
         else:
             remaining.add(name)
 
-    for subdir in (".csv-index", ".video-meta"):
+    for subdir in (".csv-index", ".video-meta", ".pdf-meta"):
         cache_dir = os.path.join(storage_path, subdir)
         if not os.path.isdir(cache_dir):
             continue

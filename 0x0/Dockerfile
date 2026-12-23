@@ -8,6 +8,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 	libmagic1 \
 	libmagic-dev \
 	libpq-dev \
+	poppler-utils \
 	&& rm -rf /var/lib/apt/lists/* \
 	&& (getent group app >/dev/null || groupadd --gid 1000 app) \
 	&& (id -u app >/dev/null 2>&1 || useradd --uid 1000 --gid app --shell /bin/false --create-home app)

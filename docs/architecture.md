@@ -11,7 +11,7 @@ This file records runtime layout, request flows, schema, and security.
 ### Goals
 1. Accept file uploads from `curl` and browsers.
 2. Derive 64-character hexadecimal HMAC-SHA256 URLs from `FHOST_LINK_SECRET`. Without the secret, a guessed URL does not tell you whether a file exists. Legacy 12-character tokens return HTTP 301.
-3. Browser previews for `.md`, `.csv`, `video/*` (with Open Graph / Twitter Card embed metadata and optional on-demand poster thumbnails via `ffmpeg`/`ffprobe`), raster `image/*`, `application/pdf`, and `text/*`. `/download/` still returns the file. HTML, SVG, XML, and JavaScript are opaque attachments.
+3. Browser previews for `.md`, `.csv`, `video/*` (with Open Graph / Twitter Card embed metadata and optional on-demand poster thumbnails via `ffmpeg`/`ffprobe`), raster `image/*`, `application/pdf` (with Open Graph / Twitter Card embed metadata and optional page-1 thumbnails via `poppler-utils`), and `text/*`. `/download/` still returns the file. HTML, SVG, XML, and JavaScript are opaque attachments.
 4. Keep the original filename on download.
 5. Reject Windows executables and Java class/archive files, serve active web content as download-only, disable remote URL fetch and shortening, send `X-Content-Type-Options: nosniff`.
 6. Store each payload once by SHA-256 (`data/up/<sha256>`). Same content, extension, and original name share a canonical link and refresh retention.
@@ -35,7 +35,7 @@ flowchart TD
         subgraph AppService["App Container (0x0st, mem_limit: 1g)"]
             UWSGI["uWSGI Server (HTTP: 8080)"]
             FLASK["Flask Application (fhost.py)"]
-            FFMPEG["ffmpeg / ffprobe\n(on-demand video metadata & poster)"]
+            FFMPEG["ffmpeg / ffprobe & poppler-utils\n(on-demand video/PDF metadata & poster)"]
             ENTRY["docker-entrypoint.sh\n(migrations & permissions)"]
         end
 
@@ -51,7 +51,7 @@ flowchart TD
     subgraph HostStorage["Host Storage (data/)"]
         UP_DIR["data/up/\n(Content-Addressed Files by SHA-256)"]
         INDEX_DIR["data/up/.csv-index/\n(On-disk CSV scan indexes)"]
-        VIDEO_META_DIR["data/up/.video-meta/\n(Poster cache, JSON meta, .slots/)"]
+        VIDEO_META_DIR["data/up/.video-meta/ & .pdf-meta/\n(Poster caches, JSON meta, shared .slots/)"]
         DB_DIR["data/db/\n(PostgreSQL: file & file_audit tables)"]
     end
 
@@ -180,7 +180,13 @@ sequenceDiagram
                 Flask-->>Browser: 200 OK (Render image_preview.html)
                 Browser->>Flask: GET /raw/<link><ext> (inline image)
             else Target is application/pdf
-                Flask-->>Browser: 200 OK (inline PDF, native viewer)
+                Flask->>Flask: Optional pdf_meta (.pdf-meta/<sha256>)
+                Flask-->>Browser: 200 OK (Render pdf_preview.html + OG/Twitter tags)
+                Browser->>Flask: GET /raw/<link><ext> (inline PDF)
+                opt Page-1 thumbnail available
+                    Browser->>Flask: GET /thumb/<link><ext>/poster.jpg
+                    Flask->>FS: Serve cached JPEG (Cache-Control: public, no-cache)
+                end
             else Target is text/* MIME
                 Flask-->>Browser: 200 OK (Render preview.html <pre>)
             else Target is binary or /download/ requested
@@ -257,7 +263,7 @@ Metadata and poster extraction is strictly an optional enhancement. `GET /raw/` 
 1. Disk retention (`cleanup_expired`).
    Scans `data/up/` and computes each file's maximum retention age from the cubic decay formula.
    Deletes expired storage payloads.
-   Prunes orphaned cache files in both `.csv-index/` and `.video-meta/` safely:
+   Prunes orphaned cache files in `.csv-index/`, `.video-meta/`, and `.pdf-meta/` safely:
    - Skips subdirectories such as `.slots/`.
    - Preserves in-flight temporary files containing `.tmp-` for a `15`-minute grace period (`900` s).
    - Re-checks on disk that the corresponding `data/up/<sha256>` payload does not exist right before deleting any cache file, preventing races with concurrent uploads.
